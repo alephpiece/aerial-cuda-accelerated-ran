@@ -31,6 +31,9 @@
 
 using namespace cuphy_i;
 using namespace descrambling;
+#if defined(__HIPCC__)
+#include "gold_short.hpp"
+#endif
 
 namespace cg = cooperative_groups;
 
@@ -244,7 +247,11 @@ __device__ void generate_dmrs(TComplex* __restrict__ dmrs_seqs, // 3 * n_rb
     // Step 1.1. compute gold sequence (in shared memory)
     for(int tid = threadIdx.x; tid < n_gold_seqs_in_B; tid += blockDim.x)
     {
+        #if defined(__HIPCC__)
+        gold_seqs[tid] = cuphyHipGold32Short(c_init, gold_start_bit + tid * 32);
+#else
         gold_seqs[tid] = gold32(c_init, gold_start_bit + tid * 32);
+#endif
         //printf("tid %d, threadIdx.x %d, symbol %d, gold32(c_init %x, n %d) has val %x\n",
         //       tid,  threadIdx.x, symbol_id, c_init, gold_start_bit + tid * 32, gold_seqs[tid]);
     }
@@ -263,7 +270,11 @@ __device__ void generate_dmrs(TComplex* __restrict__ dmrs_seqs, // 3 * n_rb
         dmrs_seqs[tid] = make_complex<TComplex>::create(r, j);
         //printf("seq %d has %f and %f\n", tid, (float)r, (float)j);
     }
+    // The following compute_map CTA barrier publishes these DMRS writes too;
+    // its mapping work accesses disjoint shared arrays before that barrier.
+#if !defined(__gfx936__)
     block.sync();
+#endif
 }
 
 __device__ inline void compute_map(uint32_t  bundles_per_level,
@@ -320,7 +331,9 @@ __device__ inline void compute_map(uint32_t  bundles_per_level,
     {
         //bitonicSort_v2(SortDir_t::ASCENDING, round_up_elements, phy_bundles);
         polar_encoder::bitonicSort<uint16_t>(polar_encoder::SortDir_t::ASCENDING, round_up_elements, phy_bundles);
-        __syncthreads();
+#if !defined(__gfx936__)
+        __syncthreads(); // gfx936 bitonicSort already has a final CTA barrier.
+#endif
     }
 }
 
@@ -436,7 +449,28 @@ __global__ void genPdcchTfSignalKernel(
     TComplex*                  s_dmrs_seqs = shmem;                                         // (n_rb * 3) * 2 * n_sym
     uint32_t*                  s_gold_seqs = (uint32_t*)&s_dmrs_seqs[(coreset_rb * 6 * 3)]; // ceil(n_rb * 6 / 32) * 2 +
 
+#if defined(__HIPCC__)
+    // Same scrambling words as the standalone producer, generated inside Run.
+    // One producer per word and CTA; no per-QAM repeated lookup.
+    __shared__ uint32_t fusedScrambling[CUPHY_PDCCH_MAX_TX_BITS_PER_DCI / 32];
+    const uint32_t seed = ((dci_params.rntiBits << 16) + dmrs_id) & 0x7fffffffU;
+    const uint32_t words = (108 * aggr_level + 31) / 32;
+    for(uint32_t i = threadIdx.x; i < words; i += blockDim.x)
+        fusedScrambling[i] = __brev(cuphyHipGold32Short(seed, i * 32));
+    // The existing block barrier below also publishes these words.
+#endif
     __shared__ uint8_t log_to_physical_map[64]; // at most 64. It's actually coreset_rb
+#if defined(__gfx936__)
+    // Each set bit gets the same rank as the serial scan, with one writer per
+    // output. The first wave owns all (at most 64) physical-map entries.
+    if(threadIdx.x < coreset_rb)
+    {
+        const unsigned bit = coreset_rb - 1 - threadIdx.x;
+        const uint64_t shifted = coreset_map >> bit;
+        if(shifted & 1)
+            log_to_physical_map[__popcll(shifted >> 1)] = threadIdx.x;
+    }
+#else
     if(threadIdx.x == 0)
     {
         uint64_t tmp_map       = coreset_map;
@@ -455,6 +489,7 @@ __global__ void genPdcchTfSignalKernel(
             tmp_map <<= 1;
         }
     }
+#endif
     __syncwarp();
     cg::thread_block block = cg::this_thread_block();
 
@@ -523,7 +558,11 @@ __global__ void genPdcchTfSignalKernel(
             int x_tx_x = (d_x_tx[idxBit / 8] >> (idxBit % 8)) & 0x1;
             int x_tx_y = (d_x_tx[idxBit / 8] >> ((idxBit + 1) % 8)) & 0x1;
 
+#if defined(__HIPCC__)
+            uint32_t scrambling_val = fusedScrambling[idxBit >> 5];
+#else
             uint32_t scrambling_val = d_x_scramSeq[idxBit >> 5];
+#endif
             int      x              = (x_tx_x + (scrambling_val >> (31 - (idxBit & 0x1F)))) & 0x1;
             int      y              = (x_tx_y + (scrambling_val >> (31 - ((idxBit + 1) & 0x1F)))) & 0x1;
 

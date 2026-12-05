@@ -18,7 +18,11 @@
 #if !defined(CUPHY_POLAR_ENCODER_CUH_INCLUDED_)
 #define CUPHY_POLAR_ENCODER_CUH_INCLUDED_
 
+#if defined(__HIPCC__)
+#include <hip/hip_cooperative_groups.h>
+#else
 #include <cooperative_groups.h>
+#endif
 
 using namespace cooperative_groups;
 
@@ -100,7 +104,14 @@ __device__ inline void bitonicSort(SortDir_t sortDir, uint32_t nSortEntries, Ten
                                        pShEntries[entry1Idx],
                                        pShEntries[entry2Idx]);
             }
+#if defined(__gfx936__)
+            // Up to 128 entries use at most 64 comparators: one physical wave.
+            // Other waves have no shared-memory accesses inside the network.
+            if(nSortEntries <= 128) __syncwarp();
+            else thisThrdBlk.sync();
+#else
             thisThrdBlk.sync();
+#endif
         }
     }
 
@@ -118,9 +129,19 @@ __device__ inline void bitonicSort(SortDir_t sortDir, uint32_t nSortEntries, Ten
                                        pShEntries[entry1Idx],
                                        pShEntries[entry2Idx]);
             }
+#if defined(__gfx936__)
+            // Up to 128 entries use at most 64 comparators: one physical wave.
+            // Other waves have no shared-memory accesses inside the network.
+            if(nSortEntries <= 128) __syncwarp();
+            else thisThrdBlk.sync();
+#else
             thisThrdBlk.sync();
+#endif
         }
     }
+#if defined(__gfx936__)
+    if(nSortEntries <= 128) thisThrdBlk.sync();
+#endif
 }
 
 } // namespace polar_encoder

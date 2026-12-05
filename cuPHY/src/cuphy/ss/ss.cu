@@ -30,6 +30,12 @@
 
 using namespace cuphy_i;
 using namespace descrambling;
+#if defined(__HIP_PLATFORM_AMD__)
+#include "gold_256.hpp"
+#define CUPHY_SSB_GOLD32 cuphyHipGold256
+#else
+#define CUPHY_SSB_GOLD32 gold32
+#endif
 
 // clang-format off
 //SSB_PSS_X_EXT, SSB_SSS_X0 and SSB_SSS_X1 each are CUPHY_SSB_N_SS_SEQ_BITS elements wide and do not depend on any config. parameters.
@@ -177,11 +183,11 @@ __global__ void ssbModTfSigKernel(TComplex** __restrict__ d_tfSignal,
 
     if(tid < max_scrambling_elements)
     {
-        scrambling_seq[tid] = gold32(NID, (tid + max_scrambling_elements * v) * 32);
+        scrambling_seq[tid] = CUPHY_SSB_GOLD32(NID, (tid + max_scrambling_elements * v) * 32);
     }
     else if((tid >= 32) && (tid < (32 + max_dmrs_elements)))
     {
-        dmrs_seq[tid - 32] = gold32(c_init, (tid - 32) * 32);
+        dmrs_seq[tid - 32] = CUPHY_SSB_GOLD32(c_init, (tid - 32) * 32);
     }
     __syncthreads();
 

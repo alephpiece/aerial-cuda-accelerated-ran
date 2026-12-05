@@ -349,8 +349,13 @@ void PdcchTx::createGraph()
     CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode6ParamsDriver, 6, &kernelParams[0]));
 
     CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_encodeRateMatchMultiDCIsNode, m_graph, nullptr, 0, &m_emptyNode5ParamsDriver));
+#if defined(__HIP_PLATFORM_AMD__)
+    // Scrambling is fused into TF; preserve the encode -> TF dependency.
+    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_genTfSignalNode, m_graph, &m_encodeRateMatchMultiDCIsNode, 1, &m_emptyNode6ParamsDriver));
+#else
     CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_genScramblingSeqNode, m_graph, &m_encodeRateMatchMultiDCIsNode, 1, &m_emptyNode2ParamsDriver));
     CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_genTfSignalNode, m_graph, &m_genScramblingSeqNode, 1, &m_emptyNode6ParamsDriver));
+#endif
     // The 3rd arg of the last kernel is uint32_t but using void* (whose size is greater), so the code is more generalizable.
 }
 
@@ -358,7 +363,9 @@ void PdcchTx::updateGraph()
 {
 
     CU_CHECK_EXCEPTION_W_TAG(NVLOG_PDCCH, cuGraphExecKernelNodeSetParams(m_graphExec, m_encodeRateMatchMultiDCIsNode, &(m_encodeRateMatchMultiDCIsLaunchCfg.kernelNodeParamsDriver)));
+#if !defined(__HIP_PLATFORM_AMD__)
     CU_CHECK_EXCEPTION_W_TAG(NVLOG_PDCCH, cuGraphExecKernelNodeSetParams(m_graphExec, m_genScramblingSeqNode, &(m_genScramblingSeqLaunchCfg.kernelNodeParamsDriver)));
+#endif
     CU_CHECK_EXCEPTION_W_TAG(NVLOG_PDCCH, cuGraphExecKernelNodeSetParams(m_graphExec, m_genTfSignalNode, &(m_genTfSignalLaunchCfg.kernelNodeParamsDriver)));
 }
 
@@ -723,8 +730,10 @@ cuphyStatus_t PdcchTx::run(const cudaStream_t& cuda_strm)
         // Currently a separate kernel, but could be fused with another one.
         // Every thread block corresponds to a DCI. Every thread in a thread block fills in an uint32_t element
         // of the scrambling sequence. The max. number of tx uint32_t elements (rounded up) is 54, thus the 2-warps thread block.
+#if !defined(__HIP_PLATFORM_AMD__)
         e = launch_kernel(m_genScramblingSeqLaunchCfg.kernelNodeParamsDriver, cuda_strm);
         if(e != CUDA_SUCCESS) return CUPHY_STATUS_INTERNAL_ERROR;
+#endif
 
         // Single kernel launch (genPdcchTfSignal) for all DCIs across all coresets.
         e = launch_kernel(m_genTfSignalLaunchCfg.kernelNodeParamsDriver, cuda_strm);

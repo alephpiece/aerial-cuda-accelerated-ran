@@ -284,6 +284,31 @@ __device__ void strmCompactionHelper(thread_block const& thisThrdBlk, thread_blo
     uint32_t nTileThrds    = thisThrdTile.size();
     uint32_t tileIdx       = thrdIdxInBlk / nTileThrds;
 
+#if defined(__gfx936__)
+    // Same exclusive prefix sums as the atomic accumulation below. One writer
+    // per logical tile count, followed by a scan in the first physical wave.
+    static_assert(N_THRDS_PER_TILE == 32);
+    thrdOffset = warpLevelExclusiveScan(pred);
+    if(thrdIdxInTile == 31 && tileIdx < nActiveThrdTiles)
+        pTileStartOffset[tileIdx] = thrdOffset + (pred ? 1 : 0);
+    __syncthreads();
+    if(thrdIdxInBlk < 32)
+    {
+        int count = thrdIdxInBlk < nActiveThrdTiles ? pTileStartOffset[thrdIdxInBlk] : 0;
+        int inclusive = count;
+        #pragma unroll
+        for(unsigned delta = 1; delta < 32; delta <<= 1)
+        {
+            int previous = __shfl_up(inclusive, delta, 32);
+            if(thrdIdxInBlk >= delta) inclusive += previous;
+        }
+        // All counts are read before any location is overwritten with offsets.
+        __syncwarp();
+        if(thrdIdxInBlk < nActiveThrdTiles)
+            pTileStartOffset[thrdIdxInBlk] = inclusive - count;
+    }
+    __syncthreads();
+#else
     // Reset thread start offset accumulators (in shared memory)
     if((0 == thrdIdxInTile) && (tileIdx < nActiveThrdTiles))
     {
@@ -316,6 +341,7 @@ __device__ void strmCompactionHelper(thread_block const& thisThrdBlk, thread_blo
     // Wait for accumulations to complete
     __syncthreads();
 
+#endif
 #ifdef ENABLE_DEBUG
     if(0 == thrdIdxInBlk) printf("nActiveThrdTiles = %d\n", nActiveThrdTiles);
     if(tileIdx < nActiveThrdTiles)
@@ -355,8 +381,10 @@ __device__ void computeInterleaverIdxs(thread_block const& thisThrdBlk, thread_b
     int32_t  thrdOffset  = 0;
     strmCompactionHelper<N_THRDS_PER_TILE>(thisThrdBlk, thisThrdTile, validInterleaverIdx, N_ACTIVE_THRD_TILES, pTileStartOffsets, thrdOffset);
 
-    // Wait for accumulations to complete
+    // strmCompactionHelper already publishes offsets with a CTA barrier.
+#if !defined(__gfx936__)
     __syncthreads();
+#endif
 
     // uint32_t nValidInterleaverBits = __syncthreads_count(pred);
     if(validInterleaverIdx)
@@ -484,8 +512,19 @@ __device__ __inline__ void xorBfly(thread_block const& thisThrdBlk, uint32_t nCo
                 pCodedWords[thrdIdxInBlk] ^= pCodedWords[thrdIdxInBlk + stride / 32];
             }
         }
+#if defined(__gfx936__)
+        // At most 16 coded words, all updated by the first Wave64.
+        // The caller publishes input with a CTA barrier before entering.
+        if(nCodedBits <= 512) __syncwarp();
+        else __syncthreads();
+#else
         __syncthreads();
+#endif
     }
+#if defined(__gfx936__)
+    if(nCodedBits <= 512) __syncthreads();
+#endif
+
 #else
     bool thrdEnable = (thrdIdxInBlk < nCodedBits / 2);
 
@@ -1157,8 +1196,21 @@ __global__ void encodeRateMatchMultipleDCIsKernel(uint8_t const* pInfoBits, uint
     uint32_t procModeBmsk = 0;
 
     // Call device functions for DCIs that are not in TM
+#if defined(__HIP_PLATFORM_AMD__)
+    if(nCodedBits == 256) {
+        encode(nInfoBits, 256, nTxBits, pInfoBits + offset, pSmem, pCodedBits + d_x_coded_offset, procModeBmsk);
+        rateMatch(nInfoBits, 256, nTxBits, pCodedBits + d_x_coded_offset, pSmem, pTxBits + tx_offset);
+    } else if(nCodedBits == 512) {
+        encode(nInfoBits, 512, nTxBits, pInfoBits + offset, pSmem, pCodedBits + d_x_coded_offset, procModeBmsk);
+        rateMatch(nInfoBits, 512, nTxBits, pCodedBits + d_x_coded_offset, pSmem, pTxBits + tx_offset);
+    } else {
     encode(nInfoBits, nCodedBits, nTxBits, pInfoBits + offset, pSmem, pCodedBits + d_x_coded_offset, procModeBmsk);
     rateMatch(nInfoBits, nCodedBits, nTxBits, pCodedBits + d_x_coded_offset, pSmem, pTxBits + tx_offset);
+    }
+#else
+    encode(nInfoBits, nCodedBits, nTxBits, pInfoBits + offset, pSmem, pCodedBits + d_x_coded_offset, procModeBmsk);
+    rateMatch(nInfoBits, nCodedBits, nTxBits, pCodedBits + d_x_coded_offset, pSmem, pTxBits + tx_offset);
+#endif
 }
 
 void encodeRateMatch(uint32_t nInfoBits, uint32_t nTxBits, uint8_t const* pInfoBits, uint32_t* pNCodedBits, uint8_t* pCodedBits, uint8_t* pTxBits, uint32_t procModeBmsk, cudaStream_t strm)
