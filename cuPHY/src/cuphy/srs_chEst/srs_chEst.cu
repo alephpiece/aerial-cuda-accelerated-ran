@@ -26,7 +26,15 @@
 #include <cmath>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#if defined(__HIP_PLATFORM_AMD__)
+// prepare.py maps math_utils.cuh's CUDA __hcmadd calls to this helper.
+// Pack both components without changing either half-precision rounding step.
+#define cuphyHipComplexFma cuphyHipPackedComplexFma
+#endif
 #include "math_utils.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#undef cuphyHipComplexFma
+#endif
 #include "cuda_fp16.h"
 #if !defined(__HIP_PLATFORM_AMD__)
 #include "mma.h"
@@ -1160,7 +1168,7 @@ static __device__ __constant__  int8_t LOW_PAPR_TABLE_1[LOW_PAPR_TABLE_1_N_ROWS]
 
 
 
-template <int nSrsScBlock, int nAntPorts, uint8_t FOCC_LENGTH, uint8_t correctDelayOffsetFlag, uint8_t combSize>
+template <int nSrsScBlock, int nAntPorts, uint8_t FOCC_LENGTH, uint8_t correctDelayOffsetFlag, uint8_t combSize, int BlockThreads = 0>
 inline __device__ void srsFilterMultiply(
    __half2 *sh_Hest,
    const __half2 *sh_rxSrs,
@@ -1207,7 +1215,7 @@ inline __device__ void srsFilterMultiply(
 //          // after A * B. Storing the data in this way means that it can be written
 //          // directly to sh_Hest and interpreted as before by the remainder of the kernel
 //          // (i.e. in the right order as __half2 values representing complex values).
-//          for (int i = block.size()-1-tid; i < nPortsPerComb*nSrsScBlock*nSrsScPerGroup; i += block.size()) {
+//          for (int i = (BlockThreads ? BlockThreads : block.size())-1-tid; i < nPortsPerComb*nSrsScBlock*nSrsScPerGroup; i += (BlockThreads ? BlockThreads : block.size())) {
 //             const int col = i % nSrsScBlock;
 //             const int portIdx = (i / nSrsScBlock) % nPortsPerComb;
 //             const int scIdx = i / (nPortsPerComb * nSrsScBlock);
@@ -1276,7 +1284,7 @@ inline __device__ void srsFilterMultiply(
     if(correctDelayOffsetFlag == 1)
     {
         // precompute phase rotation once and reuse nRxAntSrs times
-        for(int i = tid; i < nAntPorts  * nSrsScBlock; i += block.size())
+        for(int i = tid; i < nAntPorts  * nSrsScBlock; i += (BlockThreads ? BlockThreads : block.size()))
         {
             int inputScIdx = i / nAntPorts;
             int portIdx    = i % nAntPorts;
@@ -1289,7 +1297,7 @@ inline __device__ void srsFilterMultiply(
         __syncthreads();
     }
 
-    for(int i = tid; i < max_loop_iters; i += block.size())
+    for(int i = tid; i < max_loop_iters; i += (BlockThreads ? BlockThreads : block.size()))
     {
         const int portIdx = i % nAntPorts;
         const int scIdx   = (i / nAntPorts) % nSrsScBlock;
@@ -1321,7 +1329,7 @@ inline __device__ void srsFilterMultiply(
 }
 
 
- template <int combSize, int nAntPorts>
+ template <int combSize, int nAntPorts, int FixedRxAnts = 0, int FixedUes = 0, int BlockThreads = 0>
 __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDescr, srsChEstDynDescr_t* pDynDescr)
 {
    cg::thread_block thisThrdBlk = cg::this_thread_block();
@@ -1381,12 +1389,12 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
     compBlockDescr_t& compBlockDescr = pDynDescr->compBlockDescrs[compBlockIdx];
     const uint16_t    ueGroupIdx     = compBlockDescr.ueGroupIdx;
     const uint16_t    blockStartPrb  = compBlockDescr.blockStartPrb;
-    const uint16_t    nRxAntSrs      = compBlockDescr.nRxAntSrs;
+    const uint16_t    nRxAntSrs      = FixedRxAnts ? FixedRxAnts : compBlockDescr.nRxAntSrs;
     const uint16_t    blockStartAnt  = compBlockDescr.blockStartAnt;
 
    // ue group parameters:
     ueGroupDescr_t&  ueGroupDescr          = pDynDescr->ueGroupDescrs[ueGroupIdx];
-    uint16_t         nUes                  = ueGroupDescr.nUes;
+    uint16_t         nUes                  = FixedUes ? FixedUes : ueGroupDescr.nUes;
     uint16_t         firstUeInBlockIdx     = ueGroupDescr.ueIdxs[0];
     uint8_t          firstUeInBlockCombIdx = ueGroupDescr.ueCombIdxs[0];
     uint8_t          firstUeInBlockHopIdx  = ueGroupDescr.ueHopIdxs[0];
@@ -1522,28 +1530,28 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    uint8_t*  sh_ueHopIdxs               = sh_dynPtr;                              sh_dynPtr += MAX_N_ANT_PORTS_PER_COMB;               // size: [MAX_N_ANT_PORTS_PER_COMB]
 
    // initialize
-   for (int i = tid; i < nAntPorts; i += thisThrdBlk.size()) {
+   for (int i = tid; i < nAntPorts; i += (BlockThreads ? BlockThreads : thisThrdBlk.size())) {
       sh_avgScCorr[i] = __float2half2_rn(0.f);
       sh_phaseRamp[i] = 0;
       sh_portToFoccMap[i]          = ueGroupDescr.portToFoccMap[i];
       sh_portToUeIdxWithinBlock[i] = ueGroupDescr.portToUeIdxWithinBlock[i];
       sh_blockPortToUePortMap[i]   = ueGroupDescr.blockPortToUePortMap[i];
    }
-   for (int i = tid; i < nUes; i += thisThrdBlk.size()) {
+   for (int i = tid; i < nUes; i += (BlockThreads ? BlockThreads : thisThrdBlk.size())) {
       sh_ueIdxs[i]     = ueGroupDescr.ueIdxs[i];
       sh_ueCombIdxs[i] = ueGroupDescr.ueCombIdxs[i];
       sh_ueHopIdxs[i]  = ueGroupDescr.ueHopIdxs[i];
    }
 
    constexpr uint16_t INVALID_UE_IDX = 0xFFFF;
-   for (int i = tid; i < n_SRS_cs_max; i += thisThrdBlk.size()) {
+   for (int i = tid; i < n_SRS_cs_max; i += (BlockThreads ? BlockThreads : thisThrdBlk.size())) {
        csIdx2UeIdxLut[i] = INVALID_UE_IDX;  //initialize with invalid UE index
    }
 
   //static_assert(BLOCK_SIZE > N_PRB_PER_COMP_BLK, "Block size must be larger than N_PRB_PER_COMP_BLK");
 
    int max_loop_iters = nAntPorts * nSrsScBlock;
-   for (int i = tid; i < nSrsScBlock; i += thisThrdBlk.size()) {
+   for (int i = tid; i < nSrsScBlock; i += (BlockThreads ? BlockThreads : thisThrdBlk.size())) {
       int antPortIdx = i % nAntPorts;
       int scIdx      = i / nAntPorts;
       sh_avgSignalEnergySc[antPortIdx][scIdx] = 0.0f;
@@ -1560,7 +1568,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
       }
    }
 
-   for (int i = thisThrdBlk.size()-1-tid; i < FOCC_LENGTH*FOCC_LENGTH; i += thisThrdBlk.size()) {
+   for (int i = (BlockThreads ? BlockThreads : thisThrdBlk.size())-1-tid; i < FOCC_LENGTH*FOCC_LENGTH; i += (BlockThreads ? BlockThreads : thisThrdBlk.size())) {
       const int row = i / FOCC_LENGTH;
       const int col = i - row * FOCC_LENGTH; // = i % FOCC_LENGTH
       int padded_idx = row * (FOCC_LENGTH + 1) + col;
@@ -1581,7 +1589,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    max_loop_iters = nRxAntSrs * nSrsScBlock;
    // Precompute reciprocal to replace division with multiplication
    const __half2 invNRepPerHop = __float2half2_rn(1.0f / static_cast<float>(nRepPerHop));
-   for(int i = tid; i < max_loop_iters; i += thisThrdBlk.size())
+   for(int i = tid; i < max_loop_iters; i += (BlockThreads ? BlockThreads : thisThrdBlk.size()))
    {
        int scIdx  = i % nSrsScBlock;
        int antIdx = i / nSrsScBlock;
@@ -1637,7 +1645,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 
 //    STEP 2: remove cyclic shifts and apply wide filter to estimate channel
 
-   for (int i = thisThrdBlk.size()-1-tid; i < nSrsScBlock*nSrsScBlock; i += thisThrdBlk.size()) {
+   for (int i = (BlockThreads ? BlockThreads : thisThrdBlk.size())-1-tid; i < nSrsScBlock*nSrsScBlock; i += (BlockThreads ? BlockThreads : thisThrdBlk.size())) {
        const int row = i / nSrsScBlock;
        const int col = i - row*nSrsScBlock;
        sh_W_matrix_w[i] = (*pW_wide)({row, col});
@@ -1645,7 +1653,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    }
    __syncthreads();
 
-   srsFilterMultiply<nSrsScBlock, nAntPorts, FOCC_LENGTH, 0, combSize>(
+   srsFilterMultiply<nSrsScBlock, nAntPorts, FOCC_LENGTH, 0, combSize, BlockThreads>(
        sh_Hest,
        sh_rxSrs,
        sh_W_matrix_w,
@@ -1669,7 +1677,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    }
 
    max_loop_iters = nRxAntSrs * (nSrsScBlock - 1);
-   for(int i = tid; i < max_loop_iters; i += thisThrdBlk.size())
+   for(int i = tid; i < max_loop_iters; i += (BlockThreads ? BlockThreads : thisThrdBlk.size()))
    {
        int  scIdx   = i % (nSrsScBlock - 1);
        int  antIdx  = i / (nSrsScBlock - 1);
@@ -1729,7 +1737,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 //    STEP 5: remove cyclic shifts and apply narrow filter to estimate channel
     if(enableDelayOffsetCorrection==1)
     {
-        srsFilterMultiply<nSrsScBlock, nAntPorts, FOCC_LENGTH, 1, combSize>(
+        srsFilterMultiply<nSrsScBlock, nAntPorts, FOCC_LENGTH, 1, combSize, BlockThreads>(
             sh_Hest,
             sh_rxSrs,
             sh_W_matrix_n,
@@ -1745,7 +1753,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
     }
     else
     {
-        srsFilterMultiply<nSrsScBlock, nAntPorts, FOCC_LENGTH, 0, combSize>(
+        srsFilterMultiply<nSrsScBlock, nAntPorts, FOCC_LENGTH, 0, combSize, BlockThreads>(
             sh_Hest,
             sh_rxSrs,
             sh_W_matrix_n,
@@ -1768,11 +1776,11 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 
    //if(tid==0 && blockIdx.x==0) printf(">>>> nRxAntSrs %d, nSrsScBlock %d, nAntPorts %d, n_SRS_cs_max %d\n", nRxAntSrs, nSrsScBlock, nAntPorts, n_SRS_cs_max);
 
-   if (tid < thisThrdBlk.size() - WARP_SIZE) {
+   if (tid < (BlockThreads ? BlockThreads : thisThrdBlk.size()) - WARP_SIZE) {
       // All but the last warp run the following two loops to compute noise/signal
       // levels and average est values.
       max_loop_iters = nRxAntSrs * nSrsScBlock;
-      for(int i = tid; i < max_loop_iters; i += thisThrdBlk.size() - WARP_SIZE)
+      for(int i = tid; i < max_loop_iters; i += (BlockThreads ? BlockThreads : thisThrdBlk.size()) - WARP_SIZE)
       {
          int scIdx  = i % nSrsScBlock;
          int antIdx = i / nSrsScBlock;
@@ -1815,7 +1823,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 
       int numGroups = nSrsScBlock / (prgSize * nCombScPerPrb);
       max_loop_iters = nRxAntSrs * nAntPorts * numGroups;
-      for (int i = tid; i < max_loop_iters; i += thisThrdBlk.size() - WARP_SIZE) {
+      for (int i = tid; i < max_loop_iters; i += (BlockThreads ? BlockThreads : thisThrdBlk.size()) - WARP_SIZE) {
 
          const int portIdx     = i % nAntPorts;
          const int antIdx      = i / (numGroups * nAntPorts);
@@ -1899,7 +1907,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
             uint8_t  nUePorts    = sh_nUePorts[k];
             float    energyAccum = 0.0f;
 
-            for (int i = thisThrdBlk.size()-1-tid; i < nSrsScBlock; i += WARP_SIZE) {
+            for (int i = (BlockThreads ? BlockThreads : thisThrdBlk.size())-1-tid; i < nSrsScBlock; i += WARP_SIZE) {
                 for(int ueAntPortIdx = 0; ueAntPortIdx < nUePorts; ++ueAntPortIdx){
                     for (int j = 0; j < nRxAntSrs; j++) {
                         const __half2 est  = sh_Hest[antPortOffset + ueAntPortIdx + nAntPorts * i + nAntPorts * nSrsScBlock * j];
@@ -1917,7 +1925,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    constexpr int numPrbs = nSrsScBlock / nCombScPerPrb;
    // Flatten UE x PRB iteration for better parallelism (avoids sequential UE loop)
    const int totalReductionWork = nUes * numPrbs;
-   for (int idx = thisThrdBlk.size()-1-tid; idx < totalReductionWork; idx += thisThrdBlk.size()) {
+   for (int idx = (BlockThreads ? BlockThreads : thisThrdBlk.size())-1-tid; idx < totalReductionWork; idx += (BlockThreads ? BlockThreads : thisThrdBlk.size())) {
        const int ueIdxWithinBlock = idx / numPrbs;
        const int i = idx % numPrbs;
        float accum = sh_avgSignalEnergySc[ueIdxWithinBlock][i*nCombScPerPrb];
@@ -1953,7 +1961,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 
    // precompute phase rotation once and reuse nRxAntSrs times
    const float invNSrsCSMax = __frcp_rn(static_cast<float>(n_SRS_cs_max));
-   for(int i = tid; i < n_SRS_cs_max * nSrsScBlock; i += thisThrdBlk.size())
+   for(int i = tid; i < n_SRS_cs_max * nSrsScBlock; i += (BlockThreads ? BlockThreads : thisThrdBlk.size()))
    {
        int   csIdx =  i / nSrsScBlock;
        int   scIdx =  i % nSrsScBlock;
@@ -1980,7 +1988,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 
    // calculate correlation over cyclic shifts, sum over PRBs
    float notUseSumAbs2 = 0.0f;
-   for(int i = tid; i < nRxAntSrs * n_SRS_cs_max; i += thisThrdBlk.size())
+   for(int i = tid; i < nRxAntSrs * n_SRS_cs_max; i += (BlockThreads ? BlockThreads : thisThrdBlk.size()))
    {
        int antIdx = i / n_SRS_cs_max;
        int csIdx  = i - antIdx * n_SRS_cs_max;
@@ -2061,7 +2069,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
                float*    pUeRbSnr               = ueDesc.pUeRbSnr;
                uint16_t  nPrbsPerHop            = ueDesc.nPrbsPerHop;
                auto      signalEnergyNormalizer = __frcp_rn(nRxAntSrs * nCombScPerPrb * nUePorts);
-               for (int i = thisThrdBlk.size()-1-tid; i < N_PRB_PER_COMP_BLK; i += thisThrdBlk.size())
+               for (int i = (BlockThreads ? BlockThreads : thisThrdBlk.size())-1-tid; i < N_PRB_PER_COMP_BLK; i += (BlockThreads ? BlockThreads : thisThrdBlk.size()))
                {
                    sh_avgSignalEnergyPrb[ueIdxWithinBlock][i]                       = sh_avgSignalEnergyPrb[ueIdxWithinBlock][i] * signalEnergyNormalizer;
                    float rbSnr                                                      = 10.f * log10f(sh_avgSignalEnergyPrb[ueIdxWithinBlock][i] / (*sh_avgNoiseEnergy));
@@ -3352,6 +3360,21 @@ __global__ void srsChEstKernel(srsChEstStatDescr_t* pStatDescr, srsChEstDynDescr
 }
 
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Same MMSE inner implementation and launch geometry, one compiled variant per
+// homogeneous batch. Mixed batches keep the original runtime-dispatch kernel.
+template<int Comb, int Ports, bool FourRxSingleUe = false>
+__global__ __launch_bounds__(SRS_CHEST_BLOCK_SZ, 1) void srsChEstSpecializedKernel(srsChEstStatDescr_t* stat, srsChEstDynDescr_t* dyn)
+{
+    constexpr int threads = FourRxSingleUe ?
+        ((4 * (Comb == 2 ? 24 : 12) * Ports < SRS_CHEST_BLOCK_SZ) ?
+          SRS_CHEST_BLOCK_SZ/2 : SRS_CHEST_BLOCK_SZ) : 0;
+    srsChEstKernelInner<Comb, Ports, FourRxSingleUe ? 4 : 0,
+                        FourRxSingleUe ? 1 : 0, threads>(stat, dyn);
+    return;
+}
+#endif
+
 srsChEst::srsChEst()
 {}
 
@@ -3383,6 +3406,9 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
         uint8_t  max_n_SRS_cs_max = 0; // max number of cyclic shifts, no more than 12
         int      max_nSrsScBlock  = 0;
 
+        int batchComb = 0, batchPorts = 0;
+        bool homogeneous = nCompBlocks > 0;
+        bool fourRxSingleUe = nCompBlocks > 0;
         for(int compBlockIdx = 0; compBlockIdx < nCompBlocks; ++compBlockIdx)
         {
             uint16_t  nRxAntSrs       = pCpuDynDesc->compBlockDescrs[compBlockIdx].nRxAntSrs;
@@ -3392,6 +3418,9 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
             uint8_t   combSize        = pCpuDynDesc->ueDescrs[firstUeInGrpIdx].combSize;
             uint8_t   n_SRS_cs_max    = pCpuDynDesc->ueDescrs[firstUeInGrpIdx].n_SRS_cs_max;
 
+            fourRxSingleUe &= nRxAntSrs == 4 && pCpuDynDesc->ueGroupDescrs[ueGroupIdx].nUes == 1;
+            if(compBlockIdx == 0) { batchComb = combSize; batchPorts = nAntPorts; }
+            else if(batchComb != combSize || batchPorts != nAntPorts) homogeneous = false;
             const int nSrsScBlock = combSize == 4 ? 12 : 24;
             int       loop_iters  = static_cast<int>(nRxAntSrs) * nSrsScBlock * nAntPorts;
 
@@ -3413,8 +3442,57 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
         // kernel (only one kernel option for now)
         void* kernelFunc = reinterpret_cast<void*>(srsChEstKernel);
 #if defined(__HIP_PLATFORM_AMD__)
-       if(m_mmseKernel == nullptr)
-           {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_mmseKernel, kernelFunc));}
+       if(homogeneous) {
+           if(batchComb == 2) {
+               switch(batchPorts) {
+               case 1: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,1,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,1>); break;
+               case 2: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,2,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,2>); break;
+               case 3: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,3,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,3>); break;
+               case 4: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,4,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,4>); break;
+               case 5: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,5,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,5>); break;
+               case 6: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,6,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,6>); break;
+               case 7: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,7,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,7>); break;
+               case 8: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<2,8,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<2,8>); break;
+               }
+           } else if(batchComb == 4) {
+               switch(batchPorts) {
+               case 1: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,1,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,1>); break;
+               case 2: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,2,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,2>); break;
+               case 3: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,3,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,3>); break;
+               case 4: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,4,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,4>); break;
+               case 5: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,5,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,5>); break;
+               case 6: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,6,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,6>); break;
+               case 7: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,7,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,7>); break;
+               case 8: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,8,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,8>); break;
+               case 9: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,9,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,9>); break;
+               case 10: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,10,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,10>); break;
+               case 11: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,11,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,11>); break;
+               case 12: kernelFunc = fourRxSingleUe ? reinterpret_cast<void*>(srsChEstSpecializedKernel<4,12,true>)
+                    : reinterpret_cast<void*>(srsChEstSpecializedKernel<4,12>); break;
+               }
+           }
+       }
+       // Select anew when dynamic groups change; the runtime caches symbol lookup.
+       {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_mmseKernel, kernelFunc));}
        pLaunchCfg->kernelNodeParamsDriver.func = m_mmseKernel;
 #else
        {MemtraceDisableScope md;cudaGetFuncBySymbol(&pLaunchCfg->kernelNodeParamsDriver.func, kernelFunc);}
