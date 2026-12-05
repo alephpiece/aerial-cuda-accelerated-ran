@@ -41,6 +41,11 @@
 
 #include "tensor_desc.hpp" // For tensor_layout (typdefed to tensor_layout_t)
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "mapped_copy.hpp"
+#include <cstdlib>
+#endif
+
 #ifdef __CUDACC__
 #define CUPHY_BOTH __host__ __device__
 #define CUPHY_BOTH_INLINE __forceinline__ __host__ __device__
@@ -3737,7 +3742,11 @@ public:
     // Max possible number of copies is also know at this point and relevant vectors are resized accordingly.
     cuphyBatchedMemcpyHelper(size_t  max_copies, batchedMemcpySrcHint src_hint, batchedMemcpyDstHint dst_hint, bool batched_memcpy)
 #if defined(__HIP_PLATFORM_AMD__)
-        : use_batched_memcpy(false), max_memory_copies_count(0)
+        : use_batched_memcpy(src_hint == batchedMemcpySrcHint::srcIsDevice &&
+                             dst_hint == batchedMemcpyDstHint::dstIsHost &&
+                             std::getenv("CUPHY_HIP_MAPPED_D2H") &&
+                             std::getenv("CUPHY_HIP_MAPPED_D2H")[0] == '1'),
+          max_memory_copies_count(use_batched_memcpy ? max_copies : 0)
 #else
         : use_batched_memcpy((CUDA_VERSION >= 12080) && batched_memcpy), max_memory_copies_count(use_batched_memcpy ? max_copies : 0)
 #endif
@@ -3747,6 +3756,10 @@ public:
             memcpy_dst_addr.resize(max_memory_copies_count);
             memcpy_src_addr.resize(max_memory_copies_count);
             memcpy_size.resize(max_memory_copies_count);
+
+#if defined(__HIP_PLATFORM_AMD__)
+            if (cuphyHipPreloadMappedCopy() != hipSuccess) ++error_count;
+#endif
 
 #if CUDA_VERSION >= 12080
             // Could alternatively pass a cudaMemcpyKind here and infer the src and dst hints
@@ -3817,13 +3830,24 @@ public:
         // The memcpy_count check is not strictly needed, as this would also be caught when cuMemcpyBatchAsync is attempted. Can potentially remove.
         if (memcpy_count == 0)
         {
+#if defined(__HIP_PLATFORM_AMD__)
+            reset();
+            return CUPHY_STATUS_SUCCESS;
+#else
             NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT,  "Should not call cuMemcpyBatchAsync with a zero number of copies!");
             reset();
             return CUPHY_STATUS_INVALID_ARGUMENT;
+#endif
         }
 
         cuphyStatus_t status = CUPHY_STATUS_SUCCESS;
         MemtraceDisableScope md;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (cuphyHipMappedCopyBatch(memcpy_dst_addr.data(),
+                                   const_cast<const void* const*>(memcpy_src_addr.data()),
+                                   memcpy_size.data(), memcpy_count, strm, &mapped_copy_cache) != hipSuccess)
+            status = CUPHY_STATUS_INVALID_ARGUMENT;
+#endif
 #if CUDA_VERSION >= 12080
         // updateMemcpy must have been called before, as memcpy_count cannot be zero here.
         const auto batched_memcpy_attributes_count = 1;
@@ -3876,7 +3900,20 @@ public:
        return error_count;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Called by setup after new output buffers become known. Revalidating
+    // every setup prevents retaining mappings across caller reallocations.
+    void prepareMappedDestinations(std::initializer_list<void*> destinations)
+    {
+        if (use_batched_memcpy)
+            (void)cuphyHipPrepareMappedCopy(mapped_copy_cache, destinations.begin(), destinations.size());
+    }
+#endif
+
 private:
+#if defined(__HIP_PLATFORM_AMD__)
+    cuphyHipMappedCopyCache mapped_copy_cache;
+#endif
     const bool use_batched_memcpy; // control whether batched async. memcpy will be used or if we fall back to regular async. memcpy
     const size_t max_memory_copies_count; // max. size of batched_memcpy_dst_addr, src_addr and batched_memcpy_count vectors; max. number of memory copies in the cuMemcpyBatchAsync call.
     size_t batched_memcpy_attr_index = 0; // current class implementation assumes a batch will contain a single attribute

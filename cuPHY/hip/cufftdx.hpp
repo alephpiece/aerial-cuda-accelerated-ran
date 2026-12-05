@@ -1,6 +1,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <type_traits>
+#include "fft_twiddles.hpp"
 
 // cuFFTDx descriptor and in-place block C2C FFT compatibility for HIP.
 namespace cufftdx {
@@ -51,9 +52,13 @@ template<class T> struct complex {
     }
 };
 __host__ __device__ inline unsigned reverse_bits(unsigned value, unsigned bits) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return bits ? __brev(value) >> (32 - bits) : 0;
+#else
     unsigned out = 0;
     for(unsigned i = 0; i < bits; ++i) { out = (out << 1) | (value & 1u); value >>= 1; }
     return out;
+#endif
 }
 
 template<class Config> struct block_fft {
@@ -72,15 +77,11 @@ template<class Config> struct block_fft {
 
     __device__ void execute(value_type (&data)[storage_size], void* shared) const {
         auto* base = reinterpret_cast<value_type*>(shared) + threadIdx.y * fft_size;
-        #pragma unroll
-        for(unsigned i = 0; i < storage_size; ++i) base[threadIdx.x + i * threads_per_fft] = data[i];
-        __syncthreads();
         unsigned log2n = 0;
         for(unsigned n = fft_size; n > 1; n >>= 1) ++log2n;
-        for(unsigned i = threadIdx.x; i < fft_size; i += threads_per_fft) {
-            const unsigned j = reverse_bits(i, log2n);
-            if(i < j) { const value_type tmp = base[i]; base[i] = base[j]; base[j] = tmp; }
-        }
+        #pragma unroll
+        for(unsigned i = 0; i < storage_size; ++i)
+            base[reverse_bits(threadIdx.x + i * threads_per_fft, log2n)] = data[i];
         __syncthreads();
         for(unsigned len = 2; len <= fft_size; len <<= 1) {
             const unsigned half = len >> 1;
@@ -92,7 +93,11 @@ template<class Config> struct block_fft {
                 const float sign = traits::direction == fft_direction::inverse ? 1.0f : -1.0f;
                 const float angle = sign * 6.2831853071795864769f * float(k) / float(len);
                 float sine, cosine;
-                sincosf(angle, &sine, &cosine);
+                if constexpr (fft_size <= 1024 && std::is_same_v<scalar_type, float>) {
+                    const float2 twiddle = cuphy_fft_twiddles[k * (1024 / len)];
+                    cosine = twiddle.x;
+                    sine = sign * twiddle.y;
+                } else sincosf(angle, &sine, &cosine);
                 const value_type a = base[aidx];
                 const value_type b = base[bidx];
                 const scalar_type br = b.x * scalar_type(cosine) - b.y * scalar_type(sine);

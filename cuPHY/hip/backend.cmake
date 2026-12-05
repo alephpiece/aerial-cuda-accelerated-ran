@@ -24,7 +24,10 @@ execute_process(COMMAND ${Python3_EXECUTABLE} ${HIP_ROOT}/prepare.py
 file(GLOB_RECURSE HIP_INPUTS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h ${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cuh
+    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.h ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HIP_INPUTS} ${HIP_ROOT}/prepare.py)
 set(NVIPC_FMTLOG_ENABLE OFF)
 add_subdirectory(nvlog)
@@ -104,10 +107,14 @@ set(HIP_COMPONENT_SOURCES
     dl_rate_matching/dl_rate_matching.cu)
 list(TRANSFORM HIP_COMPONENT_SOURCES PREPEND ${HIP_TREE}/src/cuphy/)
 set_source_files_properties(${HIP_COMPONENT_SOURCES} PROPERTIES LANGUAGE HIP)
-# Match the upstream CUDA build's --use_fast_math policy for the PUSCH hot
+# Match the upstream CUDA build's --use_fast_math policy for the selected
 # kernels.  Clang's HIP spelling is -ffast-math; keeping the same per-source
 # scope avoids changing LDPC/CRC integer semantics.
 foreach(source IN ITEMS
+    pucch_receiver/pucch_receiver.cu
+    prach_receiver/prach_receiver.cu
+    ss/ss.cu
+    srs_chEst/srs_chEst.cu
     channel_eq/channel_eq.cu
     ch_est/ch_est.cu
     pusch_noise_intf_est/pusch_noise_intf_est.cu
@@ -115,9 +122,16 @@ foreach(source IN ITEMS
     set_property(SOURCE ${HIP_TREE}/src/cuphy/${source} APPEND
         PROPERTY COMPILE_OPTIONS -ffast-math)
 endforeach()
+# Native Wave64 tile synchronization retains memory fences and existing CTAs.
+foreach(source IN ITEMS bfc/bfc.cu polar_encoder/polar_encoder.cu
+                        pucch_F0_receiver/pucch_F0_receiver.cu)
+    set_property(SOURCE ${HIP_TREE}/src/cuphy/${source} APPEND
+        PROPERTY COMPILE_DEFINITIONS CUPHY_HIP_NATIVE_CG_SYNC=1)
+endforeach()
 set_property(SOURCE ${HIP_TREE}/src/cuphy/ch_est/ch_est.cu APPEND
     PROPERTY COMPILE_DEFINITIONS FMT_HEADER_ONLY=1)
 add_library(cuphy_hip_components STATIC ${HIP_COMPONENT_SOURCES})
+target_sources(cuphy_hip_components PRIVATE ${HIP_ROOT}/mapped_copy.hip)
 add_dependencies(cuphy_hip_components cuphy_hip_luts cuphy_hip_pucch_luts)
 target_link_libraries(cuphy_hip_components PUBLIC cuphy_hip_build aerial_utils_hip)
 target_compile_definitions(cuphy_hip_components PRIVATE CUPHY_HIP_NO_TRT=1)

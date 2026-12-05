@@ -12,7 +12,16 @@ using CUmoduleLoadingMode = hipModuleLoadingMode;
 #define CU_MODULE_EAGER_LOADING HIP_MODULE_EAGER_LOADING
 #define CU_MODULE_LAZY_LOADING HIP_MODULE_LAZY_LOADING
 #include <hip/hip_complex.h>
+#if defined(CUPHY_HIP_NATIVE_CG_SYNC) && defined(__gfx936__) && defined(__HIP_DEVICE_COMPILE__)
+// Wave64 executes each active tile in lockstep. Keep DTK's native wave
+// release/barrier/acquire ordering, avoiding its masked-sync validation loop.
+// Limit this substitution to cooperative_groups and explicitly tested sources.
+#define __syncwarp(...) __syncwarp()
 #include <hip/hip_cooperative_groups.h>
+#undef __syncwarp
+#else
+#include <hip/hip_cooperative_groups.h>
+#endif
 #include <climits>
 #include <cstddef>
 #include <cstdint>

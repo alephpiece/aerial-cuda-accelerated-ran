@@ -4711,6 +4711,21 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
         }
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Prepare address translations while descriptor transfers are in flight.
+    // No output copy or decoding work is moved out of its Run phase.
+    m_batchedMemcpyHelper[batchedMemcpyHelperTarget::NON_EH].prepareMappedDestinations({
+        m_outputPrms.pCbCrcsHost, m_outputPrms.pTbCrcsHost,
+        m_outputPrms.pTbPayloadsHost, m_outputPrms.pTaEstsHost,
+        m_outputPrms.pRssiHost, m_outputPrms.pRsrpHost,
+        m_outputPrms.pNoiseVarPreEqHost, m_outputPrms.pNoiseVarPostEqHost,
+        m_outputPrms.pSinrPreEqHost, m_outputPrms.pSinrPostEqHost,
+        m_outputPrms.pCfoHzHost, m_outputPrms.pUciPayloadsHost,
+        m_outputPrms.pNumCsi2BitsHost, m_outputPrms.pUciCrcFlagsHost,
+        m_outputPrms.pHarqDetectionStatusHost, m_outputPrms.pCsiP1DetectionStatusHost,
+        m_outputPrms.pCsiP2DetectionStatusHost});
+#endif
+
 #ifdef CUPHY_MEMTRACE
     memtrace_set_config(0);
 #endif

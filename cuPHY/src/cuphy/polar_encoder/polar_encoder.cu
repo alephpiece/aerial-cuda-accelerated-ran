@@ -640,7 +640,7 @@ __device__ void bitonicSort(SortDir_t sortDir, uint32_t nSortEntries, Tentry* pS
 
 //--------------------------------------------------------------------------------------------------------
 // Polar encoding
-__device__ void encode(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxBits, uint8_t const* pInfoBits, uint32_t* pSmem, uint8_t* pCodedBits, uint32_t procModeBmsk)
+__device__ __forceinline__ void encode(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxBits, uint8_t const* pInfoBits, uint32_t* pSmem, uint8_t* pCodedBits, uint32_t procModeBmsk)
 {
     thread_block const& thisThrdBlk = this_thread_block();
 
@@ -905,7 +905,7 @@ __device__ void encode(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxBits
 //--------------------------------------------------------------------------------------------------------
 // Polar rate-matching
 // Note: pTxBits needs to be word alinged and padded to a multiple of word length
-__device__ void rateMatch(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxBits, uint8_t const* pInCodedBits, uint32_t* pSmem, uint8_t* pTxBits)
+__device__ __forceinline__ void rateMatch(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxBits, uint8_t const* pInCodedBits, uint32_t* pSmem, uint8_t* pTxBits)
 {
     thread_block const& thisThrdBlk  = this_thread_block();
     uint32_t            thrdIdxInBlk = thisThrdBlk.thread_rank();
@@ -1059,8 +1059,14 @@ __device__ void rateMatch(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxB
 // pInfoBits   - Input , Pointer to storge of information bits (array of bytes with atleast uint32_t alignment)
 // pCodedBits  - Output, Pointer to storge of coded bits for debub (array of bytes with atleast uint32_t alignment)
 // pTxBits     - Output, Pointer to storage of transmit bits (array of bytes with atleast uint32_t alignment)
+#if defined(__HIP_PLATFORM_AMD__)
+template<unsigned StaticCoded>
+#endif
 __global__ void encodeRateMatchKernel(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxBits, uint8_t const* pInfoBits, uint8_t* pCodedBits, uint8_t* pTxBits, uint32_t procModeBmsk)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (StaticCoded != 0) nCodedBits = StaticCoded;
+#endif
     // invInterleaverIdxs - interleaver index inverse map: offsets of interleaver indices within the
 
     //    object              overlaid             size
@@ -1198,7 +1204,19 @@ void encodeRateMatch(uint32_t nInfoBits, uint32_t nTxBits, uint8_t const* pInfoB
 #endif
 
     *pNCodedBits = nCodedBits;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Specialize valid code lengths; preserve the original (32,16,1) CTA.
+    switch(nCodedBits) {
+    case 32: encodeRateMatchKernel<32><<<gridDim, blockDim, 0, strm>>>(nInfoBits, nCodedBits, nTxBits, pInfoBits, pCodedBits, pTxBits, procModeBmsk); break;
+    case 64: encodeRateMatchKernel<64><<<gridDim, blockDim, 0, strm>>>(nInfoBits, nCodedBits, nTxBits, pInfoBits, pCodedBits, pTxBits, procModeBmsk); break;
+    case 128: encodeRateMatchKernel<128><<<gridDim, blockDim, 0, strm>>>(nInfoBits, nCodedBits, nTxBits, pInfoBits, pCodedBits, pTxBits, procModeBmsk); break;
+    case 256: encodeRateMatchKernel<256><<<gridDim, blockDim, 0, strm>>>(nInfoBits, nCodedBits, nTxBits, pInfoBits, pCodedBits, pTxBits, procModeBmsk); break;
+    case 512: encodeRateMatchKernel<512><<<gridDim, blockDim, 0, strm>>>(nInfoBits, nCodedBits, nTxBits, pInfoBits, pCodedBits, pTxBits, procModeBmsk); break;
+    default: encodeRateMatchKernel<0><<<gridDim, blockDim, 0, strm>>>(nInfoBits, nCodedBits, nTxBits, pInfoBits, pCodedBits, pTxBits, procModeBmsk);
+    }
+#else
     encodeRateMatchKernel<<<gridDim, blockDim, 0, strm>>>(nInfoBits, nCodedBits, nTxBits, pInfoBits, pCodedBits, pTxBits, procModeBmsk);
+#endif
 }
 
 cuphyStatus_t kernelSelectEncodeRateMatchMultiDCIs(cuphyEncoderRateMatchMultiDCILaunchCfg_t* pLaunchCfg,

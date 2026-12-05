@@ -181,7 +181,7 @@ int main(int argc, char* argv[])
 
         printf("Execution time: Polar encoding + Rate matching \n");
         printf("---------------------------------------------------------------\n");
-        printf("Average (over %d runs) elapsed time in usec (CUDA event) = %.0f\n",
+        printf("Average (over %d runs) elapsed time in usec (CUDA event) = %.4f\n",
                nIter,
                elapsedMs * 1000 / nIter);
 
