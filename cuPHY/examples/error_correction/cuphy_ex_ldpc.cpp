@@ -589,6 +589,9 @@ int main(int argc, char* argv[])
             }
             hdf5hpp::hdf5_file f = hdf5hpp::hdf5_file::create(outputFilename.c_str());
             tv.export_hdf5(f);
+            // Retain every decoded bit when exporting a correctness case,
+            // including cases with intentionally noisy channel inputs.
+            cuphy::write_HDF5_dataset(f, tDecode, "decodedData");
             // Also write out the soft output data. We will convert to FP32
             // for convenience in reading.
             if(writeSoftOutputs)

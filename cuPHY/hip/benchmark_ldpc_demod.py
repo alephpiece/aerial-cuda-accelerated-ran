@@ -27,6 +27,8 @@ def main():
     p.add_argument('--trials', type=int, default=15)
     p.add_argument('--steady-runs', type=int, default=1000)
     p.add_argument('--cpu', type=int)
+    p.add_argument('--cu-mask',
+                   help='Optional process-scoped CU list; for example 0 for the one-codeword latency experiment')
     p.add_argument('--high-clock', action='store_true',
                    help='Temporarily use the normal high performance level and restore it at exit')
     p.add_argument('--exclusive', action='store_true',
@@ -34,6 +36,9 @@ def main():
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, HIP_VISIBLE_DEVICES=str(args.device), CUPHY_HIP_BENCHMARK_LOG='1')
+    if args.cu_mask is not None:
+        env.update(ROCR_VISIBLE_DEVICES=str(args.device), HIP_VISIBLE_DEVICES='0',
+                   HSA_CU_MASK='0:' + args.cu_mask)
     env.pop('CUPHY_HIP_LDPC_GENERIC', None)
     if args.cpu is not None:
         os.sched_setaffinity(0, {args.cpu})
@@ -50,6 +55,10 @@ def main():
                     start_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()),
                     timer='original example API loop between GPU events',
                     ldpc_block=384, demod_block=1024,
+                    cu_mask=args.cu_mask,
+                    runtime_environment={key: env.get(key) for key in
+                        ['HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HSA_CU_MASK',
+                         'HIP_FORCE_DEV_KERNARG', 'HIP_DIRECT_DISPATCH']},
                     a100x_ldpc_us=17.4, a100x_demod_us=56.6,
                     a100x_baseline='A100X-examples-benchmark-result.txt; historical single run',
                     caution='Shared-card measurements do not establish an isolated-device acceptance result'
@@ -122,13 +131,17 @@ def main():
             group = [r for r in rows if r['example'] == name and r['mode'] == mode]
             values = [r['api_us'] for r in group]
             median = statistics.median(values)
+            mean = statistics.mean(values)
             comparable = mode != 'steady'
             summary.append(dict(example=name, mode=mode, trials=len(values),
-                median_us=median, mean_us=statistics.mean(values), min_us=min(values), max_us=max(values),
+                median_us=median, mean_us=mean, min_us=min(values), max_us=max(values),
                 a100x_historical_us=baseline if comparable else '',
-                bw100_extra_latency_pct=(median / baseline - 1) * 100 if comparable else '',
-                within_30pct_observed=median <= baseline * 1.3 if mode == 'after' else '',
-                isolated_acceptance=args.exclusive if mode == 'after' else '',
+                bw100_extra_latency_pct=(mean / baseline - 1) * 100 if comparable else '',
+                bw100_median_extra_latency_pct=(median / baseline - 1) * 100 if comparable else '',
+                within_30pct_observed=mean <= baseline * 1.3 if mode == 'after' else '',
+                isolated_device_confirmed=args.exclusive,
+                isolated_acceptance=(args.exclusive and mean <= baseline * 1.3)
+                    if mode == 'after' else '',
                 median_context_init_us=statistics.median([r['context_init_us'] for r in group
                     if r['context_init_us'] is not None]) if any(r['context_init_us'] is not None for r in group) else '',
                 median_process_wall_us=statistics.median(r['process_wall_us'] for r in group)))

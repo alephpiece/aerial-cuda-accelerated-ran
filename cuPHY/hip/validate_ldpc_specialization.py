@@ -48,7 +48,7 @@ def main():
             counts.append(int(count[1]))
         with h5py.File(outputs[0]) as a, h5py.File(outputs[1]) as b:
             equal = {key: a[key][...].tobytes() == b[key][...].tobytes()
-                     for key in ['sourceData', 'inputLLR', 'outputLLR']}
+                     for key in ['sourceData', 'inputLLR', 'outputLLR', 'decodedData']}
         result = dict(case=name, tensors_byte_equal=equal, hard_bit_error_counts=counts,
                       passed=all(equal.values()) and counts[0] == counts[1])
         results.append(result)
@@ -62,11 +62,13 @@ def main():
             (384, 8, 1, -6), (384, 8, 1, 0), (384, 8, 1, 20)]:
         compare(f'z{z}-p{parity}-n{iterations}-snr{snr}',
                 ['-Z', str(z), '-p', str(parity), '-n', str(iterations), '-S', str(snr)])
+    for z in [2, 3, 7, 15, 24, 56, 96, 192]:
+        compare(f'packing-z{z}', ['-Z', str(z), '-S', '0'])
     compare('codewords4', ['-w', '4'])
     compare('codewords4-iterations3', ['-w', '4', '-n', '3', '-S', '0'])
-    for norm in ['0.5', '1.0']:
+    for norm in ['0.0', '0.5', '1.0']:
         compare(f'norm{norm}', ['-m', norm, '-S', '0'])
-    for clamp in ['0.00001', '2']:
+    for clamp in ['0.00001', '2', '32', '64']:
         compare(f'clamp{clamp}', ['-C', clamp, '-S', '0'])
 
     # Exercise ties, signed zero, subnormals and saturation using the public
@@ -75,7 +77,9 @@ def main():
         zeros=np.array([0.0, -0.0], dtype=np.float32),
         ties=np.array([1., 1., -1., -1., 2., -2.], dtype=np.float32),
         half_subnormals=np.array([2.**-24, -(2.**-24), 2.**-14, -(2.**-14)], dtype=np.float32),
-        saturated=np.array([1e10, -1e10, 0., -0.], dtype=np.float32))
+        saturated=np.array([1e10, -1e10, 0., -0.], dtype=np.float32),
+        nonfinite=np.array([np.nan, np.inf, -np.inf, 0., -0.,
+                            np.finfo(np.float32).max], dtype=np.float32))
     for name, pattern in patterns.items():
         path = args.output / f'input-{name}.h5'
         shutil.copyfile(seed, path)

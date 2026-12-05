@@ -145,6 +145,54 @@ namespace
 // The launch geometry is identical to the generic tensor-interface kernel.
 namespace
 {
+#if defined(__gfx936__)
+template <int STEP = 0>
+__device__ __forceinline__ void bg1_pack_wave_register(uint32_t& packed,
+                                                      const __half* app, int wave, int lane)
+{
+    const unsigned long long votes = __ballot(llr_hard_decision(app[wave * 1408 + STEP * 64 + lane]));
+    asm volatile("v_writelane_b32 %0, %1, %2\n\t"
+                 "v_writelane_b32 %0, %3, %4\n\t"
+                 : "+v"(packed) : "s"(uint32_t(votes)), "n"(2 * STEP),
+                                   "s"(uint32_t(votes >> 32)), "n"(2 * STEP + 1));
+    if constexpr(STEP + 1 < 22) bg1_pack_wave_register<STEP + 1>(packed, app, wave, lane);
+}
+
+#endif
+
+__device__ __forceinline__ void bg1_hard_output(const LDPC_kernel_params& params,
+                                               const __half* app_smem)
+{
+    ldpc_dec_output_params<__half> out(params, blockIdx.x);
+#if defined(__gfx936__)
+    if(blockDim.x == 384 && out.num_cw_bits == 8448)
+    {
+        // Six Wave64 groups each produce 44 consecutive uint32_t words.
+        // Write each ballot half directly into its destination VGPR lane.
+        // Every lane participates, and all 264 original output words remain.
+        // The fixed instruction sequence retains no per-word SGPR masks.
+        const int lane = int(threadIdx.x) & 63;
+        const int wave = int(threadIdx.x) / 64;
+        uint32_t packed = 0;
+        bg1_pack_wave_register(packed, app_smem, wave, lane);
+        if(lane < 44) out.dst_gmem[wave * 44 + lane] = packed;
+        return;
+    }
+#endif
+    for(int word = int(threadIdx.x); word < out.out_words_per_cw; word += int(blockDim.x))
+    {
+        uint32_t packed = 0;
+        #pragma unroll
+        for(int bit = 0; bit < 32; ++bit)
+        {
+            const int index = word * 32 + bit;
+            if(index < out.num_cw_bits && llr_hard_decision(app_smem[index]))
+                packed |= uint32_t{1} << bit;
+        }
+        out.dst_gmem[word] = packed;
+    }
+}
+
 struct bg1_min_sum_update
 {
     static __device__ __forceinline__ void update_value(word_t& minima, int& index,
@@ -261,7 +309,7 @@ void ldpc2_BG1_reg_index_fp_desc_dyn_fp32_rows8(LDPC_kernel_params params,
     cfg::schedule_t sched(params, bgdesc,
                           static_cast<int>(__cvta_generic_to_shared(smem)), threadIdx.x);
     for(int iter = 0; iter < params.max_iterations; ++iter) sched.do_iteration();
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+    bg1_hard_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
     if(params.soft_out != nullptr)
         ldpc_dec_soft_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
 }
@@ -283,7 +331,7 @@ void ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8(LDPC_kernel_params params)
     cfg::schedule_t sched(params, bg,
                           static_cast<int>(__cvta_generic_to_shared(smem)), threadIdx.x);
     for(int iter = 0; iter < params.max_iterations; ++iter) sched.do_iteration();
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+    bg1_hard_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
     if(params.soft_out != nullptr)
         ldpc_dec_soft_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
 }
@@ -303,7 +351,7 @@ void ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8_iter1(LDPC_kernel_params pa
     cfg::schedule_t sched(params, bg,
                           static_cast<int>(__cvta_generic_to_shared(smem)), threadIdx.x);
     sched.do_iteration(); // Exactly the one iteration requested by the caller.
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+    bg1_hard_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
     if(params.soft_out != nullptr)
         ldpc_dec_soft_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
 }
