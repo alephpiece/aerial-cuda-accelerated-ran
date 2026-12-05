@@ -66,6 +66,41 @@ __device__ inline void bitonicSort(SortDir_t sortDir, uint32_t nSortEntries, Ten
     // There are log2(nSortEntries) comparator stages with stage-n perfomring n*(nSortEntries/2) parallel comparisons
     // Consequently nSortEntries is constrained to be a power of 2
 
+#if defined(__gfx936__)
+    if(nSortEntries <= 128)
+    {
+        // The same bitonic network, with up to two entries per Wave64 lane.
+        // Shuffle exchanges replace shared-memory exchanges at every stage.
+        thisThrdBlk.sync();
+        if(tIdx < 64)
+        {
+            Tentry a = tIdx < nSortEntries ? pShEntries[tIdx] : Tentry{};
+            Tentry b = tIdx + 64 < nSortEntries ? pShEntries[tIdx + 64] : Tentry{};
+            for(unsigned size = 2; size <= nSortEntries; size <<= 1)
+            {
+                for(unsigned stride = size >> 1; stride; stride >>= 1)
+                {
+                    Tentry pa, pb;
+                    if(stride == 64) { pa = b; pb = a; }
+                    else {
+                        pa = static_cast<Tentry>(__shfl_xor(a, stride, 64));
+                        pb = static_cast<Tentry>(__shfl_xor(b, stride, 64));
+                    }
+                    const bool ascendingA = size == nSortEntries ? sortDir == SortDir_t::ASCENDING : (tIdx & size) == 0;
+                    const bool ascendingB = size == nSortEntries ? sortDir == SortDir_t::ASCENDING : ((tIdx + 64) & size) == 0;
+                    const bool minA = ((tIdx & stride) == 0) == ascendingA;
+                    const bool minB = (((tIdx + 64) & stride) == 0) == ascendingB;
+                    a = minA ? (a < pa ? a : pa) : (a > pa ? a : pa);
+                    b = minB ? (b < pb ? b : pb) : (b > pb ? b : pb);
+                }
+            }
+            if(tIdx < nSortEntries) pShEntries[tIdx] = a;
+            if(tIdx + 64 < nSortEntries) pShEntries[tIdx + 64] = b;
+        }
+        thisThrdBlk.sync();
+        return;
+    }
+#endif
     bool thrdEnable = (tIdx < nSortEntries / 2);
 
     // Within each comparator stage, the first parallel comparison set starts with the widest possible stride
