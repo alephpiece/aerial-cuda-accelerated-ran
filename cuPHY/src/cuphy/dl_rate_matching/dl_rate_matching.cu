@@ -1452,6 +1452,328 @@ __device__ void QAM256_work_Nl_3(uint32_t CB_start_qam_per_layer, int EdivQm_bit
 }
 
 
+#if defined(__HIP_PLATFORM_AMD__)
+namespace
+{
+constexpr unsigned DlMaxTile = 512;
+
+__device__ __forceinline__ uint32_t dl_gold_word(uint32_t seed, unsigned word)
+{
+    // The second LFSR stays zero for a zero seed.
+    return seed == 0 ? GOLD_1_SEQ_LUT[word] : gold32(seed, word * 32);
+}
+
+struct DlBitSelection
+{
+    const uint32_t* input;
+    int start;
+    int fillerStart;
+    int fillerCount;
+    int firstPass;
+    int cycle;
+
+    __device__ __forceinline__ unsigned bit(int index) const
+    {
+        int position;
+        if (index < firstPass)
+        {
+            position = index + start;
+            if (start <= fillerStart && position >= fillerStart)
+                position += fillerCount;
+        }
+        else
+        {
+            position = (index - firstPass) % cycle;
+            if (position >= fillerStart)
+                position += fillerCount;
+        }
+        return (input[position >> 5] >> (position & 31)) & 1u;
+    }
+};
+
+__device__ __forceinline__ DlBitSelection dl_bit_selection(
+    const dlRateMatchingDescr_t& desc, const PdschPerTbParams& tb, unsigned tbId, unsigned cbId)
+{
+    const int start = desc.d_k0_array[tbId];
+    const int fillerStart = tb.K - 2 * tb.Zc - tb.F;
+    const int cbInput = (desc.d_TB_start_offset_array[tbId] >> 5) + cbId * ((tb.N + 31) >> 5);
+    return {desc.d_rate_matching_input + cbInput, start, fillerStart, static_cast<int>(tb.F),
+            static_cast<int>(tb.Ncb) - start - (start <= fillerStart ? static_cast<int>(tb.F) : 0),
+            static_cast<int>(tb.Ncb - tb.F)};
+}
+
+// A CTA owns 128 consecutive output bits from one layer. Each lane reads
+// the inverse interleaver position, and each half wave stores its whole word.
+template<unsigned Qm>
+__device__ void dl_rate_write_tile(const dlRateMatchingDescr_t& desc, const PdschPerTbParams& tb,
+                                   unsigned tbId, unsigned cbId, unsigned er, unsigned goldStart,
+                                   unsigned tile, unsigned layer)
+{
+    const unsigned layers = desc.enable_layer_mapping ? tb.Nl : 1;
+    const unsigned words = desc.enable_layer_mapping
+                               ? ((desc.emax >> 5) + layers - 1) / layers : desc.emax >> 5;
+    const unsigned tileBit = tile * blockDim.x;
+    if (tileBit >= words * 32)
+        return;
+
+    const unsigned local = threadIdx.x;
+    const unsigned outputBit = tileBit + local;
+    const unsigned bitsPerLayer = er / layers;
+    const unsigned tileGoldStart = goldStart + ((tileBit / Qm) * layers + layer) * Qm;
+    constexpr unsigned maxGoldWords = (DlMaxTile + Qm) * MAX_DL_LAYERS_PER_TB / 32 + 2;
+    __shared__ uint32_t gold[maxGoldWords];
+    if (desc.enable_scrambling && tileBit < bitsPerLayer)
+    {
+        const unsigned lastOutputBit = min(tileBit + blockDim.x, bitsPerLayer) - 1;
+        const unsigned lastGoldBit = goldStart + ((lastOutputBit / Qm) * layers + layer) * Qm + lastOutputBit % Qm;
+        const unsigned goldWord = (tileGoldStart >> 5) + local;
+        if (goldWord <= (lastGoldBit >> 5))
+            gold[local] = dl_gold_word(tb.cinit, goldWord);
+        __syncthreads();
+    }
+
+    bool bit = false;
+    if (outputBit < bitsPerLayer)
+    {
+        const unsigned qam = (outputBit / Qm) * layers + layer;
+        const unsigned qamBit = outputBit % Qm;
+        const auto select = dl_bit_selection(desc, tb, tbId, cbId);
+        bit = select.bit(qamBit * (er / Qm) + qam);
+        if (desc.enable_scrambling)
+        {
+            const unsigned scrambleBit = goldStart + qam * Qm + qamBit;
+            bit ^= (gold[(scrambleBit >> 5) - (tileGoldStart >> 5)] >> (scrambleBit & 31)) & 1u;
+        }
+    }
+
+    const uint64_t packed = __ballot(bit);
+    if ((local & 31) == 0 && outputBit < words * 32)
+    {
+        unsigned physicalLayer = 0;
+        if (desc.enable_layer_mapping)
+        {
+            const auto& dmrs = desc.d_params[tbId];
+            physicalLayer = calculate_layer_id(dmrs.port_ids[layer], dmrs.n_scid, dmrs.nlAbove16);
+        }
+        const unsigned cbOutput = ((physicalLayer * desc.num_TBs + tbId) * desc.cmax + cbId) * (desc.emax >> 5);
+        desc.d_rate_matching_output[cbOutput + (outputBit >> 5)] = packed >> (local & 32);
+    }
+}
+
+__global__ void dl_rate_matching_wave64(dlRateMatchingDescr_t* descriptor)
+{
+#if defined(__gfx936__)
+    const auto& desc = *descriptor;
+    const unsigned tbId = blockIdx.y;
+    const unsigned cbId = blockIdx.x;
+    const auto& tb = desc.cfg_workspace[tbId];
+    if (cbId >= tb.num_CBs)
+        return;
+    const unsigned layers = desc.enable_layer_mapping ? tb.Nl : 1;
+    const unsigned words = ((desc.emax >> 5) + layers - 1) / layers;
+    const unsigned tiles = (words + blockDim.x / 32 - 1) / (blockDim.x / 32);
+    const unsigned layer = blockIdx.z / tiles;
+    if (layer >= layers)
+        return;
+    const unsigned tile = blockIdx.z - layer * tiles;
+    const bool beforeSplit = cbId < desc.d_Er_array[2 * tbId];
+    const unsigned er = desc.d_Er_array[2 * tbId + 1] + (beforeSplit ? 0 : tb.Qm * tb.Nl);
+    const unsigned goldStart = beforeSplit ? cbId * er : tb.G - (tb.num_CBs - cbId) * er;
+    switch (tb.Qm)
+    {
+    case CUPHY_QAM_4: dl_rate_write_tile<2>(desc, tb, tbId, cbId, er, goldStart, tile, layer); break;
+    case CUPHY_QAM_16: dl_rate_write_tile<4>(desc, tb, tbId, cbId, er, goldStart, tile, layer); break;
+    case CUPHY_QAM_64: dl_rate_write_tile<6>(desc, tb, tbId, cbId, er, goldStart, tile, layer); break;
+    case CUPHY_QAM_256: dl_rate_write_tile<8>(desc, tb, tbId, cbId, er, goldStart, tile, layer); break;
+    }
+#endif
+}
+
+// Large batches already occupy many CUs. Read adjacent QAMs across all
+// layers and have a group of lanes write each complete deinterleaved word.
+template<unsigned Qm>
+__device__ void dl_rate_write_qam_group(const dlRateMatchingDescr_t& desc, const PdschPerTbParams& tb,
+                                        unsigned tbId, unsigned cbId, unsigned er, unsigned goldStart)
+{
+    const unsigned layers = tb.Nl;
+    constexpr unsigned qamsPerWord = 32 / Qm;
+    const unsigned words = ((desc.emax >> 5) + layers - 1) / layers;
+    const unsigned firstQam = blockIdx.z * blockDim.x;
+    const unsigned paddedQams = words * qamsPerWord * layers;
+    if (firstQam >= paddedQams)
+        return;
+
+    const unsigned qam = firstQam + threadIdx.x;
+    const unsigned numQams = er / Qm;
+    const unsigned goldWord = (goldStart + firstQam * Qm) >> 5;
+    __shared__ uint32_t gold[DlMaxTile * Qm / 32 + 1];
+    if (desc.enable_scrambling && firstQam < numQams)
+    {
+        const unsigned lastQam = min(firstQam + blockDim.x, numQams);
+        const unsigned word = goldWord + threadIdx.x;
+        if (word <= ((goldStart + lastQam * Qm - 1) >> 5))
+            gold[threadIdx.x] = dl_gold_word(tb.cinit, word);
+        __syncthreads();
+    }
+
+    unsigned symbol = 0;
+    if (qam < numQams)
+    {
+        const auto selection = dl_bit_selection(desc, tb, tbId, cbId);
+#pragma unroll
+        for (unsigned bit = 0; bit < Qm; ++bit)
+            symbol |= selection.bit(bit * numQams + qam) << bit;
+
+        if (desc.enable_scrambling)
+        {
+            const unsigned bit = goldStart + qam * Qm;
+            const unsigned element = (bit >> 5) - goldWord;
+            const unsigned shift = bit & 31;
+            symbol ^= gold[element] >> shift;
+            if (shift + Qm > 32)
+                symbol ^= gold[element + 1] << (32 - shift);
+            symbol &= (1u << Qm) - 1;
+        }
+    }
+
+    const unsigned qamInWord = (qam / layers) & (qamsPerWord - 1);
+    unsigned packed = symbol << (qamInWord * Qm);
+    for (unsigned stride = layers; stride < layers * qamsPerWord; stride <<= 1)
+        packed |= __shfl_xor(packed, stride, 64);
+    if (qamInWord == 0 && qam < paddedQams)
+    {
+        const auto& dmrs = desc.d_params[tbId];
+        const unsigned physicalLayer = calculate_layer_id(dmrs.port_ids[qam & (layers - 1)], dmrs.n_scid, dmrs.nlAbove16);
+        const unsigned cbOutput = ((physicalLayer * desc.num_TBs + tbId) * desc.cmax + cbId) * (desc.emax >> 5);
+        desc.d_rate_matching_output[cbOutput + qam / (layers * qamsPerWord)] = packed;
+    }
+}
+
+__global__ void dl_rate_matching_wave64_groups(dlRateMatchingDescr_t* descriptor)
+{
+    const auto& desc = *descriptor;
+    const unsigned tbId = blockIdx.y;
+    const unsigned cbId = blockIdx.x;
+    const auto& tb = desc.cfg_workspace[tbId];
+    if (cbId >= tb.num_CBs)
+        return;
+    const bool beforeSplit = cbId < desc.d_Er_array[2 * tbId];
+    const unsigned er = desc.d_Er_array[2 * tbId + 1] + (beforeSplit ? 0 : tb.Qm * tb.Nl);
+    const unsigned goldStart = beforeSplit ? cbId * er : tb.G - (tb.num_CBs - cbId) * er;
+    switch (tb.Qm)
+    {
+    case CUPHY_QAM_4: dl_rate_write_qam_group<2>(desc, tb, tbId, cbId, er, goldStart); break;
+    case CUPHY_QAM_16: dl_rate_write_qam_group<4>(desc, tb, tbId, cbId, er, goldStart); break;
+    case CUPHY_QAM_256: dl_rate_write_qam_group<8>(desc, tb, tbId, cbId, er, goldStart); break;
+    }
+}
+
+template<unsigned Qm>
+__device__ __forceinline__ __half2 dl_modulate(unsigned bits, float beta)
+{
+    if constexpr (Qm == 2)
+    {
+        const float scale = 0.707106781186547f * beta;
+        return make_complex<__half2>::create((bits & 1) ? -scale : scale, (bits & 2) ? -scale : scale);
+    }
+    else if constexpr (Qm == 4)
+        return make_complex<__half2>::create(rev_qam_16_long[bits & 0x05] * beta,
+                                             rev_qam_16_long[(bits >> 1) & 0x05] * beta);
+    else if constexpr (Qm == 6)
+        return make_complex<__half2>::create(rev_qam_64[map_index_6bits(bits)] * beta,
+                                             rev_qam_64[map_index_6bits(bits >> 1)] * beta);
+    else
+        return make_complex<__half2>::create(rev_qam_256[map_index_8bits(bits)] * beta,
+                                             rev_qam_256[map_index_8bits(bits >> 1)] * beta);
+}
+
+template<unsigned Qm>
+__device__ void dl_write_constellation_tile(
+    const dlRateMatchingDescr_t& desc, const PdschPerTbParams& tb, const PdschDmrsParams& dmrs,
+    const PdschUeGrpParams& ueGroup, unsigned tbId, unsigned cbId, unsigned numQams,
+    unsigned cbStartQam, unsigned goldStart, bool csiPresent)
+{
+    const unsigned qamBegin = blockIdx.z * blockDim.x;
+    if (qamBegin >= numQams)
+        return;
+    const unsigned local = threadIdx.x;
+    const unsigned qam = qamBegin + local;
+    const unsigned tileGoldWord = (goldStart + qamBegin * Qm) >> 5;
+    __shared__ uint32_t gold[DlMaxTile * Qm / 32 + 1];
+    if (desc.enable_scrambling)
+    {
+        const unsigned tileEnd = min(qamBegin + blockDim.x, numQams);
+        const unsigned word = tileGoldWord + local;
+        if (word <= ((goldStart + tileEnd * Qm - 1) >> 5))
+            gold[local] = dl_gold_word(tb.cinit, word);
+        __syncthreads();
+    }
+
+    if (qam >= numQams)
+        return;
+
+    const auto select = dl_bit_selection(desc, tb, tbId, cbId);
+    unsigned bits = 0;
+#pragma unroll
+    for (unsigned bit = 0; bit < Qm; ++bit)
+        bits |= select.bit(bit * numQams + qam) << bit;
+
+    if (desc.enable_scrambling)
+    {
+        const unsigned start = goldStart + qam * Qm;
+        const unsigned element = (start >> 5) - tileGoldWord;
+        const unsigned offset = start & 31;
+        bits ^= gold[element] >> offset;
+        if (offset + Qm > 32)
+            bits ^= gold[element + 1] << (32 - offset);
+        bits &= (1u << Qm) - 1;
+    }
+    const unsigned qamWithinLayer = qam / tb.Nl;
+    const unsigned layer = qam - qamWithinLayer * tb.Nl;
+    const int physicalLayer = calculate_layer_id(dmrs.port_ids[layer], dmrs.n_scid, dmrs.nlAbove16);
+    const unsigned qamInTb = cbStartQam / tb.Nl + qamWithinLayer;
+    const unsigned rePerBwp = dmrs.num_BWP_PRBs * CUPHY_N_TONES_PER_PRB;
+    const unsigned rePerSymbol = dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB;
+    const uint16_t dmrsSymbols = dmrs.dmrsCdmGrpsNoData1 ? dmrs.dmrs_sym_loc : DMRS_CDM_GRPS_NO_DATA_NOT_1_FLAG;
+    uint16_t* reMap = static_cast<uint16_t*>(desc.temp_xtf_re_map)
+        + dmrs.cell_index_in_cell_group * (desc.max_PRB_BWP * OFDM_SYMBOLS_PER_SLOT * CUPHY_N_TONES_PER_PRB + OFDM_SYMBOLS_PER_SLOT);
+    const unsigned destination = csiPresent
+        ? output_index_no_precoding<true>(dmrs.start_Rb, qamInTb, rePerSymbol, &dmrs, &ueGroup,
+            dmrs.data_sym_loc, rePerBwp, reMap, physicalLayer, dmrsSymbols)
+        : output_index_no_precoding<false>(dmrs.start_Rb, qamInTb, rePerSymbol, &dmrs, &ueGroup,
+            dmrs.data_sym_loc, rePerBwp, reMap, physicalLayer, dmrsSymbols);
+    reinterpret_cast<__half2*>(dmrs.cell_output_tensor_addr)[destination] = dl_modulate<Qm>(bits, dmrs.beta_qam);
+}
+
+__global__ void dl_rate_matching_modulation_wave64(dlRateMatchingDescr_t* descriptor)
+{
+    const auto& desc = *descriptor;
+    const unsigned tbId = blockIdx.y;
+    const unsigned cbId = blockIdx.x;
+    const auto& tb = desc.cfg_workspace[tbId];
+    if (cbId >= tb.num_CBs)
+        return;
+
+    const auto& dmrs = desc.d_params[tbId];
+    const auto& ueGroup = desc.d_ue_grp_params[dmrs.ueGrp_idx];
+    const int skipped = ueGroup.cumulative_skipped_REs[dmrs.num_data_symbols - 1];
+    const int reCount = tb.max_REs - skipped;
+    const int quotient = floorf(reCount * (1.0f / tb.num_CBs));
+    const int split = tb.num_CBs - (reCount - quotient * tb.num_CBs);
+    const unsigned numQams = (quotient + (cbId >= split)) * tb.Nl;
+    const unsigned qamStart = cbId < split ? cbId * numQams : cbId * numQams - split * tb.Nl;
+    const unsigned goldStart = qamStart * tb.Qm;
+    switch (tb.Qm)
+    {
+    case CUPHY_QAM_4: dl_write_constellation_tile<2>(desc, tb, dmrs, ueGroup, tbId, cbId, numQams, qamStart, goldStart, skipped != 0); break;
+    case CUPHY_QAM_16: dl_write_constellation_tile<4>(desc, tb, dmrs, ueGroup, tbId, cbId, numQams, qamStart, goldStart, skipped != 0); break;
+    case CUPHY_QAM_64: dl_write_constellation_tile<6>(desc, tb, dmrs, ueGroup, tbId, cbId, numQams, qamStart, goldStart, skipped != 0); break;
+    case CUPHY_QAM_256: dl_write_constellation_tile<8>(desc, tb, dmrs, ueGroup, tbId, cbId, numQams, qamStart, goldStart, skipped != 0); break;
+    }
+}
+} // namespace
+#endif
+
 template<bool precoding>
 __global__ void
 __launch_bounds__(288, 4) /* previously used 3 blocks because 4 was not possible if we used -DCUPHY_GENCODE_ARCH_LIST="75". Since we're not using this, switched to 4. */
@@ -2526,11 +2848,37 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
     size_t layer_mapping_shmem_elements = (enable_layer_mapping) ? rounded_emax * MAX_DL_LAYERS_PER_TB : rounded_emax;
     size_t shmem_size = (scrambling_shmem_elements + layer_mapping_shmem_elements) * sizeof(uint32_t);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    bool wave64 = er_max != 0 && (!enable_modulation || (enable_layer_mapping && precoding == 0));
+    if (wave64)
+    {
+        int device;
+        hipDeviceProp_t properties;
+        CUDA_CHECK(hipGetDevice(&device));
+        CUDA_CHECK(hipGetDeviceProperties(&properties, device));
+        wave64 = strncmp(properties.gcnArchName, "gfx936", 6) == 0;
+    }
+    for (int tb = 0; wave64 && tb < num_TBs; ++tb)
+        wave64 = h_params[tb].testModel == 0 && h_params[tb].Nl > 0 &&
+                 h_params[tb].Nl <= MAX_DL_LAYERS_PER_TB &&
+                 (h_params[tb].Qm == 2 || h_params[tb].Qm == 4 ||
+                  h_params[tb].Qm == 6 || h_params[tb].Qm == 8);
+    bool groupWave = wave64 && !enable_modulation && enable_layer_mapping &&
+                    static_cast<uint64_t>(desc.cmax) * num_TBs >= 32;
+    for (int tb = 0; groupWave && tb < num_TBs; ++tb)
+        groupWave = (h_params[tb].Nl & (h_params[tb].Nl - 1)) == 0 && h_params[tb].Qm != 6;
+#endif
+
     if (enable_modulation) {
         // Always update the kernel function, as the presence of precoding for the cells in a cell group
         // can change throughout the cuPHY PDSCH object's lifetime.
         // This is also the case for standalone components.
         cudaFunction_t device_function;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (wave64) {
+            CUDA_CHECK(cudaGetFuncBySymbol(&device_function, reinterpret_cast<void*>(dl_rate_matching_modulation_wave64)));
+        } else
+#endif
         if (precoding == 0) {
             {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&device_function, reinterpret_cast<void*>(fused_dl_rm_and_modulation<false>)));}
             // In some cases, shmem_size may exceed 48KB, which requires an explicit opt-in.
@@ -2553,7 +2901,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
             //CUDA_CHECK(cudaFuncSetAttribute(fused_dl_rm_and_modulation<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
         }
 #if defined(__HIP_PLATFORM_AMD__)
-        CU_CHECK(hipFuncSetAttribute(reinterpret_cast<const void*>(device_function),
+        if (!wave64)
+            CU_CHECK(hipFuncSetAttribute(reinterpret_cast<const void*>(device_function),
                                      hipFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
 #else
         CU_CHECK(cuFuncSetAttribute(device_function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shmem_size));
@@ -2575,8 +2924,17 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
         // Always update the kernel functions, as the presence of precoding for the cells in a cell group
         // can change throughout the cuPHY PDSCH object's lifetime.
         // This is also the case for standalone components.
+#if defined(__HIP_PLATFORM_AMD__)
+        if (wave64) {
+            CUDA_CHECK(cudaGetFuncBySymbol(&rm_device_function, (groupWave ? reinterpret_cast<void*>(dl_rate_matching_wave64_groups)
+                                                                          : reinterpret_cast<void*>(dl_rate_matching_wave64))));
+        } else
+#endif
         {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&rm_device_function, reinterpret_cast<void*>(dl_rate_matching)));}
         {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&restructuring_device_function, reinterpret_cast<void*>(restructure_rate_matching_output)));}
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!wave64)
+#endif
         CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(dl_rate_matching), cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
 
         dlRateMatchingLaunchConfig->m_kernelNodeParams[0].func = rm_device_function;
@@ -2600,6 +2958,39 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
         dlRateMatchingLaunchConfig->m_kernelNodeParams[1].gridDimZ  = 1;
         dlRateMatchingLaunchConfig->m_kernelNodeParams[1].sharedMemBytes = 0;
     }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    if (wave64)
+    {
+        auto& params = dlRateMatchingLaunchConfig->m_kernelNodeParams[0];
+        const unsigned tile = static_cast<uint64_t>(desc.cmax) * num_TBs >= 32 ? DlMaxTile : 128;
+        params.blockDimX = tile;
+        unsigned tileBits = er_max;
+        if (enable_modulation)
+        {
+            unsigned minQm = 8;
+            for (int tb = 0; tb < num_TBs; ++tb)
+                minQm = std::min(minQm, static_cast<unsigned>(h_params[tb].Qm));
+            tileBits /= minQm;
+        }
+        params.gridDimZ = (tileBits + tile - 1) / tile;
+        if (groupWave)
+        {
+            params.gridDimZ = 0;
+            params.blockDimX = 128;
+            for (int tb = 0; tb < num_TBs; ++tb)
+            {
+                const unsigned layers = h_params[tb].Nl;
+                const unsigned words = (rounded_emax + layers - 1) / layers;
+                const unsigned qams = words * layers * 32 / h_params[tb].Qm;
+                params.gridDimZ = std::max(params.gridDimZ, (qams + 127) / 128);
+            }
+        }
+        else if (!enable_modulation && enable_layer_mapping)
+            params.gridDimZ += MAX_DL_LAYERS_PER_TB - 1;
+        params.sharedMemBytes = 0;
+    }
+#endif
 
     return CUPHY_STATUS_SUCCESS;
 }

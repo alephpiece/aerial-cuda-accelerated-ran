@@ -30,7 +30,11 @@
 // using NUM_LLRS_PROCESSED_PER_THRD = 32 will decrease the number of CTAs, but it increases the number of sequential iterations
 // using smaller NUM_LLRS_PROCESSED_PER_THRD would increase number of CTAs, as a result increases number of instructions that are per CTA,
 // but it reduces the number of iterations in the main for loop in de_rate_matching_global2
+#if defined(__HIP_PLATFORM_AMD__)
+#define NUM_LLRS_PROCESSED_PER_THRD 4
+#else
 #define NUM_LLRS_PROCESSED_PER_THRD 32
+#endif
 
 
 using namespace cuphy_i;
@@ -387,7 +391,8 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
             const uint32_t index              = THREAD_IDX_IN_WARP * NUM_WARPS_PER_TB + WARP_IDX;
 
             // each thread in a warp computes a word of the descrambling sequence that will be used at step "warpLane"
-            mySeq = gold32n(tbPrms.cinit, cbLLRStartIndex + index * WORD_SIZE);
+            if (THREAD_IDX_IN_WARP < NUM_LLRS_PROCESSED_PER_THRD)
+                mySeq = gold32n(tbPrms.cinit, cbLLRStartIndex + index * WORD_SIZE);
         }
 
         //====================================================================================================================================================

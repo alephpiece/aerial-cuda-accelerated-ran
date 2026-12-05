@@ -19,6 +19,9 @@
 #include <string>
 #include "pusch_rx.hpp"
 #include "pusch_utils.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "pusch_initialization.hpp"
+#endif
 #include "cuphy.hpp"
 #include "cuphy_api.h"
 #include "util.hpp"
@@ -6610,6 +6613,10 @@ void PuschRx::allocAndLinkPolBuffers(cuphyPolarUciSegPrm_t&     uciSegPrms,
 
 void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    CuphyHipPuschInitialization initialization{};
+#endif
+
     //------------------------------------------------------------------
     // Allocate front-end memory
 
@@ -6720,7 +6727,11 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
 
     // mark the final offset and memset
     size_t finalOffset = m_LinearAlloc.offset();
+#if defined(__HIP_PLATFORM_AMD__)
+    initialization.regions[0] = {initAddr, finalOffset - initOffset, 0};
+#else
     CUDA_CHECK(cudaMemsetAsync(initAddr, 0, finalOffset - initOffset, phase1Stream));
+#endif
 
     // Per UE group tensor allocations
     int NUM_ANTENNAS, NUM_LAYERS, NF, NUM_DMRS_SYMS, NUM_DATA_SYMS, NH, NUM_PRBS;
@@ -6930,7 +6941,11 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
     initAddr   = static_cast<char*>(m_LinearAlloc.address()) + initOffset;
     m_outputPrms.pTbCrcsDevice               = static_cast<uint32_t*>(m_LinearAlloc.alloc(m_outputPrms.totNumTbs * sizeof(uint32_t)));
     finalOffset = m_LinearAlloc.offset();
+#if defined(__HIP_PLATFORM_AMD__)
+    initialization.regions[1] = {initAddr, finalOffset - initOffset, 0xFF};
+#else
     CUDA_CHECK(cudaMemsetAsync(initAddr, 0xFF, finalOffset - initOffset, phase1Stream));
+#endif
 
     m_outputPrms.pCbCrcsDevice               = static_cast<uint32_t*>(m_LinearAlloc.alloc(m_outputPrms.totNumCbs * sizeof(uint32_t)));
     m_outputPrms.pTbPayloadsDevice           = static_cast<uint8_t*>(m_LinearAlloc.alloc(m_outputPrms.totNumPayloadBytes));
@@ -6944,7 +6959,11 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
 
     void* uciPayloadsAddrVoid                = m_LinearAlloc.alloc(m_outputPrms.totNumUciPayloadBytes);
     m_outputPrms.pUciPayloadsDevice          = static_cast<uint8_t*>(uciPayloadsAddrVoid);
+#if defined(__HIP_PLATFORM_AMD__)
+    initialization.regions[2] = {m_outputPrms.pUciPayloadsDevice, m_outputPrms.totNumUciPayloadBytes, 0};
+#else
     CUDA_CHECK(cudaMemsetAsync(m_outputPrms.pUciPayloadsDevice, 0, m_outputPrms.totNumUciPayloadBytes, phase1Stream));
+#endif
 
     m_outputPrms.pNumCsi2BitsDevice          = static_cast<uint16_t*>(m_LinearAlloc.alloc(m_nCsi2Ues * sizeof(uint16_t)));
 
@@ -6993,7 +7012,12 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
     //CUDA_CHECK(cudaMemsetAsync(m_outputPrms.pCsiP2DetectionStatusDevice, 2, m_nUes, phase1Stream)); //no CSI part 2, default set to CRC Failure, SCF FAPIv10.04, Table 3–125
 
     finalOffset = m_LinearAlloc.offset();
+#if defined(__HIP_PLATFORM_AMD__)
+    initialization.regions[3] = {initAddr, finalOffset - initOffset, CUPHY_FAPI_DTX};
+    CUDA_CHECK(cuphyHipInitializePusch(initialization, phase1Stream));
+#else
     CUDA_CHECK(cudaMemsetAsync(initAddr, CUPHY_FAPI_DTX, finalOffset - initOffset, phase1Stream)); //default set to DTX, SCF FAPIv10.04, Table 3–125
+#endif
 
     uint16_t uciUeIdx = 0;
 

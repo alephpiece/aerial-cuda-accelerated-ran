@@ -490,6 +490,33 @@ __device__ __inline__ void xorBfly(thread_block const& thisThrdBlk, uint32_t nCo
 {
     uint32_t thrdIdxInBlk = thisThrdBlk.thread_rank();
 
+#if defined(__gfx936__)
+    // The five in-word stages use shifts. The remaining stages exchange
+    // whole coded words between lanes, preserving the polar butterfly.
+    if (nCodedBits <= 32 * 64)
+    {
+        const auto words = nCodedBits / 32;
+        if (thrdIdxInBlk < words)
+        {
+            uint32_t word = pCodedWords[thrdIdxInBlk];
+            word ^= (word >> 1) & 0x55555555u;
+            word ^= (word >> 2) & 0x33333333u;
+            word ^= (word >> 4) & 0x0f0f0f0fu;
+            word ^= (word >> 8) & 0x00ff00ffu;
+            word ^= (word >> 16) & 0x0000ffffu;
+            for (unsigned stride = 1; stride < words; stride <<= 1)
+            {
+                const uint32_t peer = __shfl_xor(word, stride, 64);
+                if ((thrdIdxInBlk & stride) == 0)
+                    word ^= peer;
+            }
+            pCodedWords[thrdIdxInBlk] = word;
+        }
+        __syncthreads();
+        return;
+    }
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__)
     // Same log2(N) XOR butterfly stages; coalesce the 32 independent bit
     // updates in a word into integer XOR/shift instructions. CTA unchanged.

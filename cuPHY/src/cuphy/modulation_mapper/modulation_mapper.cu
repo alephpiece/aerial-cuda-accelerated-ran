@@ -152,8 +152,9 @@ __device__ uint32_t input_index_calc(int max_bits_per_layer, int allocated_Rbs, 
 
 __device__ uint32_t flat_input_index_calc_256QAM(const uint32_t* __restrict__ modulation_input) {
 
-    int input_index = (blockIdx.x << 6) + (threadIdx.x >> 2);
-    int symbol_start_bit = ((threadIdx.x & 0x3) << 3);
+    const unsigned symbol = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned input_index = symbol >> 2;
+    const unsigned symbol_start_bit = (symbol & 3u) << 3;
     uint32_t bit_values = (modulation_input[input_index] >> symbol_start_bit);
     return bit_values;
 }
@@ -180,19 +181,18 @@ __device__ uint32_t flat_input_index_calc_64QAM(const uint32_t* __restrict__ mod
 
 __device__ uint32_t flat_input_index_calc_16QAM(const uint32_t* __restrict__ modulation_input) {
 
-    int input_index = (blockIdx.x << 5) + (threadIdx.x >> 3); // Hardcoded for blockDim.x of 256
-    int symbol_start_bit = ((threadIdx.x & 0x7) << 2); // multiply by 4 within a block; modulation order
+    const unsigned symbol = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned input_index = symbol >> 3;
+    const unsigned symbol_start_bit = (symbol & 7u) << 2;
     uint32_t bit_values = (modulation_input[input_index] >> symbol_start_bit);
     return bit_values;
 }
 
 __device__ uint32_t flat_input_index_calc_4QAM(const uint32_t* __restrict__ modulation_input) {
 
-    // Some values are hardcoded based on blockDim.x
-    // threadIdx.x >> 4 is divided by (sizeof(uint32_t)*8 / modulation_order) => only influenced by modulation order
-    // blockIdx.x << 4 is multiplied by (blockDim.x * modulation_order) / (sizeof(uint32_t)*8)
-    int input_index = (blockIdx.x << 4) + (threadIdx.x >> 4); // Hardcoded for blockDim.x of 256
-    int symbol_start_bit = ((threadIdx.x & 0xF) << 1); // multiply by 2 within a block, the modulation order
+    const unsigned symbol = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned input_index = symbol >> 4;
+    const unsigned symbol_start_bit = (symbol & 15u) << 1;
     uint32_t bit_values = (modulation_input[input_index] >> symbol_start_bit);
     return bit_values;
 }
@@ -422,8 +422,13 @@ cuphyStatus_t CUPHYWINAPI cuphySetupModulation(cuphyModulationLaunchConfig_t mod
         modulationLaunchConfig->m_kernelNodeParams.func = modulation_device_function;
     }
 
-    // Have a thread per symbol. NB: some values in the kernels are hardcoded for 256 threads per block.
-    int num_threads = (max_num_symbols >= 256) ? 256 : max_num_symbols;
+    // Have a thread per symbol.
+#if defined(__HIP_PLATFORM_AMD__)
+    const int blockLimit = max_num_symbols >= 32768 ? 512 : 256;
+#else
+    constexpr int blockLimit = 256;
+#endif
+    int num_threads = std::min(max_num_symbols, blockLimit);
     modulationLaunchConfig->m_kernelNodeParams.blockDimX = num_threads;
     modulationLaunchConfig->m_kernelNodeParams.blockDimY = 1;
     modulationLaunchConfig->m_kernelNodeParams.blockDimZ = 1;

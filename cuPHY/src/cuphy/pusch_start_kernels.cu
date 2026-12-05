@@ -22,6 +22,10 @@
 
 #include "pusch_start_kernels.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "pusch_initialization.hpp"
+#endif
+
 namespace
 {
 __device__ __forceinline__ unsigned long long get_ptimer_ns()
@@ -202,3 +206,51 @@ void StartKernels::setDeviceGraphLaunchKernelParams(cuphyPuschRxDglLaunchCfg_t* 
                         });
 }
 } // namespace pusch
+
+#if defined(__HIP_PLATFORM_AMD__)
+namespace
+{
+constexpr size_t PuschInitThreads = 128;
+constexpr size_t PuschInitTile = PuschInitThreads * sizeof(uint4);
+
+__global__ void initialize_pusch_regions(CuphyHipPuschInitialization batch)
+{
+    size_t tile = blockIdx.x;
+    for (const auto& region : batch.regions)
+    {
+        const size_t tiles = (region.size + PuschInitTile - 1) / PuschInitTile;
+        if (tile >= tiles)
+        {
+            tile -= tiles;
+            continue;
+        }
+
+        auto* address = static_cast<uint8_t*>(region.address);
+        const size_t offset = tile * PuschInitTile + threadIdx.x * sizeof(uint4);
+        if (offset + sizeof(uint4) <= region.size && (reinterpret_cast<uintptr_t>(address) & 15) == 0)
+        {
+            const uint32_t word = uint32_t(region.value) * 0x01010101u;
+            *reinterpret_cast<uint4*>(address + offset) = make_uint4(word, word, word, word);
+        }
+        else
+        {
+            for (size_t i = offset; i < min(offset + sizeof(uint4), region.size); ++i)
+                address[i] = region.value;
+        }
+        return;
+    }
+}
+} // namespace
+
+hipError_t cuphyHipInitializePusch(CuphyHipPuschInitialization batch, hipStream_t stream)
+{
+    size_t blocks = 0;
+    for (const auto& region : batch.regions)
+        blocks += (region.size + PuschInitTile - 1) / PuschInitTile;
+    if (blocks == 0)
+        return hipSuccess;
+
+    initialize_pusch_regions<<<blocks, PuschInitThreads, 0, stream>>>(batch);
+    return hipGetLastError();
+}
+#endif
