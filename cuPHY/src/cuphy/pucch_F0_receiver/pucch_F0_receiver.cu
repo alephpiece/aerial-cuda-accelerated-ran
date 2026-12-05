@@ -178,6 +178,31 @@ pucchF0RxKernel(pucchF0RxDynDescr_t* pDynDescr)
 
     float* group_cor_arr = &cor_array[local_group * N_TONES_PER_PRB * MAX_SYMS_F0];
 
+#if defined(__gfx936__)
+    const int lane = tile.thread_rank();
+    const uint16_t hoppingId = pDynDescr->pCellPrms[cellIdx].pucchHoppingId;
+    const uint16_t slot = pDynDescr->pCellPrms[cellIdx].slotNum;
+    // The hopping and cyclic-shift words use independent seeds. Compute
+    // both in the same wave instruction stream and broadcast their results.
+    uint32_t word = 0;
+    if (lane == 1 || (lane == 0 && group_data->groupHopFlag))
+    {
+        const uint32_t seed = lane == 0 ? hoppingId / 30 : hoppingId;
+        const uint32_t offset = lane == 0 ? 16 * slot : 112 * slot + 8 * group_data->startSym;
+        word = descrambling::gold32n(seed, offset);
+    }
+    const uint32_t hoppingWord = tile.shfl(word, 0);
+    const uint32_t shiftWord = tile.shfl(word, 1);
+    const unsigned base = hoppingId % 30;
+    const unsigned firstSequence = (base + (hoppingWord & LOWER_BYTE_BMSK) % 30) % 30;
+    const unsigned secondSequence = (group_data->freqHopFlag && group_data->groupHopFlag)
+        ? (base + ((hoppingWord >> 8) & LOWER_BYTE_BMSK) % 30) % 30
+        : firstSequence;
+    const uint16_t cyclicShift[2] = {
+        static_cast<uint16_t>(shiftWord & LOWER_BYTE_BMSK),
+        static_cast<uint16_t>((shiftWord >> 8) & LOWER_BYTE_BMSK)
+    };
+#else
     // Populate group sequences using gold codes
     {
         uint16_t pucchHoppingId = pDynDescr->pCellPrms[cellIdx].pucchHoppingId;
@@ -217,6 +242,11 @@ pucchF0RxKernel(pucchF0RxDynDescr_t* pDynDescr)
 
     // Lane without our group
     int lane = tile.thread_rank();
+
+    const auto firstSequence = group_data->u[0];
+    const auto secondSequence = group_data->u[1];
+    const auto* cyclicShift = group_data->csCommon;
+#endif
 
     tensor_ref<const __half2> tDataRx(pDynDescr->pCellPrms[cellIdx].tDataRx.pAddr, pDynDescr->pCellPrms[cellIdx].tDataRx.strides);
 
@@ -352,15 +382,15 @@ pucchF0RxKernel(pucchF0RxDynDescr_t* pDynDescr)
     // Fetch rBase values for first and second symbol
     if(lane < N_TONES_PER_PRB)
     {
-        group_r1[lane] = d_rBase[group_data->u[0]][lane];
+        group_r1[lane] = d_rBase[firstSequence][lane];
 
         if(group_data->freqHopFlag && group_data->groupHopFlag)
         {
-            group_r2[lane] = d_rBase[group_data->u[1]][lane];
+            group_r2[lane] = d_rBase[secondSequence][lane];
         }
         else
         {
-            group_r2[lane] = d_rBase[group_data->u[0]][lane];
+            group_r2[lane] = d_rBase[firstSequence][lane];
         }
     }
 
@@ -455,29 +485,29 @@ pucchF0RxKernel(pucchF0RxDynDescr_t* pDynDescr)
         {
             if(group_data->srFlag[uci])
             {
-                UpdateCsArray<1>(group_data->csCommon, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
+                UpdateCsArray<1>(cyclicShift, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
             }
         }
         else if(group_data->bitLenHarq[uci] == 1)
         {
             if(group_data->srFlag[uci])
             {
-                UpdateCsArray<4>(group_data->csCommon, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
+                UpdateCsArray<4>(cyclicShift, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
             }
             else
             {
-                UpdateCsArray<2>(group_data->csCommon, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
+                UpdateCsArray<2>(cyclicShift, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
             }
         }
         else
         {
             if(group_data->srFlag[uci])
             {
-                UpdateCsArray<8>(group_data->csCommon, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
+                UpdateCsArray<8>(cyclicShift, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
             }
             else
             {
-                UpdateCsArray<4>(group_data->csCommon, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
+                UpdateCsArray<4>(cyclicShift, group_data->nSym, group_data->cs0[uci], group_cor_arr, &index, &max_corr);
             }
         }
 

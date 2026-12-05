@@ -22,7 +22,7 @@
 #include "tensor_desc.hpp"
 #include "type_convert.hpp"
 
-#include <cufftdx.hpp>
+#include "cufftdx.hpp"
 
 #define NUM_THREAD 256
 
@@ -161,7 +161,11 @@ __global__ void block_fft_kernel(cuFloatComplex** d_fft, uint32_t numFfts) {
     extern __shared__ complex_type shared_mem[];
 
     // Execute FFT
+#if defined(__HIP_PLATFORM_AMD__)
+    FFT().execute_radix4(thread_data, shared_mem);
+#else
     FFT().execute(thread_data, shared_mem);
+#endif
 
     for (int i = 0; i < FFT::storage_size; i++) {
         // Save results

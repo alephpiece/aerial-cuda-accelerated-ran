@@ -356,6 +356,165 @@ void ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8_iter1(LDPC_kernel_params pa
         ldpc_dec_soft_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+namespace
+{
+constexpr int splitLifting = 384;
+constexpr int splitThreads = splitLifting * 2;
+
+template <int Row, int Edge>
+__device__ __forceinline__ int split_column_address(int column)
+{
+    constexpr int node = vnode_index<1, Row, Edge>::value;
+    constexpr int shift = vnode_shift<1, set_index<splitLifting>::value, Row, Edge>::value % splitLifting;
+    const int shifted = column + shift;
+    return node * splitLifting + shifted - (shifted >= splitLifting ? splitLifting : 0);
+}
+
+template <int Row, int Edge = 0>
+__device__ __forceinline__ void split_serial_addresses(int column, int* addresses)
+{
+    addresses[Edge] = 2 * split_column_address<Row, Edge>(column);
+    if constexpr (Edge + 1 < row_degree<1, Row>::value)
+        split_serial_addresses<Row, Edge + 1>(column, addresses);
+}
+
+template <int Row>
+__device__ __forceinline__ void split_serial_row(const LDPC_kernel_params& params, int column, int offset)
+{
+    using Processor = cC2V_index<__half, 1, sign_mgr_t, bg1_min_sum_update, app_loader, app_writer>;
+    int addresses[row_degree<1, Row>::value];
+    word_t values[app_num_words<__half, 1, Row>::value];
+    split_serial_addresses<Row>(column, addresses);
+    c2v_storage_t state;
+    state.init();
+    Processor processor;
+    processor.template process_row<Row>(params, values, addresses, state, offset);
+}
+
+template <int Row, int Pair = 0>
+__device__ __forceinline__ void split_load(int column, bool odd, const __half* app,
+                                          int* position, uint16_t* input)
+{
+    constexpr int degree = row_degree<1, Row>::value;
+    constexpr int evenEdge = Pair * 2;
+    constexpr int oddEdge = evenEdge + 1;
+    if constexpr (oddEdge < degree)
+        position[Pair] = odd ? split_column_address<Row, oddEdge>(column)
+                             : split_column_address<Row, evenEdge>(column);
+    else
+        position[Pair] = split_column_address<Row, evenEdge>(column);
+    const uint16_t word = __half_as_ushort(app[position[Pair]]);
+    input[Pair] = (oddEdge == degree && odd) ? uint16_t{0x7c00} : word;
+    if constexpr (oddEdge + 1 < degree)
+        split_load<Row, Pair + 1>(column, odd, app, position, input);
+}
+
+// Match the original FP sign policy, including both zero encodings.
+__device__ __forceinline__ unsigned split_sign(uint16_t word)
+{
+    return ((word & 0x8000u) || (word & 0x7fffu) == 0) ? 0x8000u : 0;
+}
+
+template <int Row>
+__device__ __forceinline__ void split_layer(const LDPC_kernel_params& params, __half* app, int sharedOffset)
+{
+    constexpr int degree = row_degree<1, Row>::value;
+    constexpr int pairs = (degree + 1) / 2;
+    const int lane = threadIdx.x & 63;
+    const bool odd = lane >= 32;
+    const int column = (threadIdx.x >> 6) * 32 + (lane & 31);
+    int position[pairs];
+    uint16_t input[pairs];
+    split_load<Row>(column, odd, app, position, input);
+    unsigned first = 0xffff;
+    unsigned second = 0xffff;
+    unsigned arg = 0;
+    unsigned parity = 0;
+    bool nan = false;
+#pragma unroll
+    for (int i = 0; i < pairs; ++i)
+    {
+        const unsigned key = input[i] & 0x7fffu;
+        const bool replace = key < first;
+        second = replace ? first : min(second, key);
+        first = replace ? key : first;
+        arg = replace ? unsigned(i) : arg;
+        parity ^= split_sign(input[i]);
+        nan |= key > 0x7c00u;
+    }
+    const unsigned otherFirst = __shfl_xor(first, 32, 64);
+    const unsigned otherSecond = __shfl_xor(second, 32, 64);
+    const unsigned otherParity = __shfl_xor(parity, 32, 64);
+    const bool otherNan = __shfl_xor(int(nan), 32, 64) != 0;
+    if (nan || otherNan)
+    {
+        // Preserve the reference ordering for unordered comparisons.
+        if (!odd)
+            split_serial_row<Row>(params, column, sharedOffset);
+    }
+    else
+    {
+        const bool wins = first < otherFirst;
+        const unsigned min1 = min(first, otherFirst);
+        const unsigned min2 = wins ? min(second, otherFirst) : min(first, otherSecond);
+        const auto norm = params.norm.f16x2.x;
+        const uint16_t norm1 = __half_as_ushort(__hmul(__ushort_as_half(min1), norm)) & 0x7fffu;
+        const uint16_t norm2 = __half_as_ushort(__hmul(__ushort_as_half(min2), norm)) & 0x7fffu;
+#pragma unroll
+        for (int i = 0; i < pairs; ++i)
+        {
+            if (2 * i + int(odd) < update_row_degree<1, Row>::value)
+            {
+                const uint16_t c2v = ((wins && arg == i) ? norm2 : norm1) |
+                    (parity ^ otherParity ^ split_sign(input[i]));
+                app[position[i]] = __hadd(__ushort_as_half(input[i]), __ushort_as_half(c2v));
+            }
+        }
+    }
+    __syncthreads();
+    if constexpr (Row + 1 < 8)
+        split_layer<Row + 1>(params, app, sharedOffset);
+}
+}
+
+extern "C" __global__ __launch_bounds__(splitThreads, 1)
+void ldpc2_BG1_layered_split_z384_rows8_iter1(LDPC_kernel_params params)
+{
+    extern __shared__ char smem[];
+    params.Z = splitLifting;
+    params.z2 = 768; params.z4 = 1536; params.z8 = 3072; params.z16 = 6144;
+    params.num_parity_nodes = 8;
+    params.num_var_nodes = 30;
+    using Loader = llr_loader_variable_batch_convert<float, 4, llr_op_clamp>;
+    Loader::load_sync(smem, params, blockIdx.x);
+    auto* app = reinterpret_cast<__half*>(smem);
+    split_layer<0>(params, app, static_cast<int>(__cvta_generic_to_shared(smem)));
+#if defined(__gfx936__)
+    ldpc_dec_output_params<__half> out(params, blockIdx.x);
+    if (out.num_cw_bits == 8448)
+    {
+        const int wave = threadIdx.x >> 6;
+        if (wave < 6)
+        {
+            const int lane = threadIdx.x & 63;
+            uint32_t packed = 0;
+            bg1_pack_wave_register(packed, app, wave, lane);
+            if (lane < 44)
+                out.dst_gmem[wave * 44 + lane] = packed;
+        }
+    }
+    else
+#endif
+    {
+        bg1_hard_output(params, app);
+    }
+    if (params.soft_out)
+        ldpc_dec_soft_output(params, app);
+}
+#endif
+
+
 #endif
 
 
@@ -807,7 +966,11 @@ cuphyStatus_t reg_index_fp_desc_dyn::decode(ldpc::decoder&                     d
                 static const bool forceGeneric = std::getenv("CUPHY_HIP_LDPC_GENERIC") != nullptr;
                 if(params.Z == 384 && params.num_parity_nodes == 8 &&
                    params.max_iterations == 1 && !forceGeneric)
+#if defined(__HIP_PLATFORM_AMD__)
+                    ldpc2_BG1_layered_split_z384_rows8_iter1<<<grdDim, splitThreads, SHMEM_SIZE, strm>>>(params);
+#else
                     ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8_iter1<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params);
+#endif
                 else if(params.Z == 384 && params.num_parity_nodes == 8 && !forceGeneric)
                     ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params);
                 else if(params.num_parity_nodes <= 8 && !forceGeneric)

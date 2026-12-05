@@ -108,7 +108,7 @@ struct computeBlocksCommonPrms_t final
     uint16_t             nNoiseIntsPerGrid;      // per-grid number of time intervals for noise measurment
 };
 
-struct __align__(32) rkhsUeGrpPrms_t
+struct alignas(32) rkhsUeGrpPrms_t
 {
     uint8_t    gridBitMask;
     gridPrm_t  gridPrms[2];
@@ -117,7 +117,7 @@ struct __align__(32) rkhsUeGrpPrms_t
     computeBlocksCommonPrms_t computeBlocksCommonPrms;
 };
 
-struct __align__(32) rkhsComputeBlockPrms_t
+struct alignas(32) rkhsComputeBlockPrms_t
 {
     uint16_t ueGrpIdx;                 // ueGrp that compute block belongs to
     uint16_t startInputPrb;            // first prb input to compute block

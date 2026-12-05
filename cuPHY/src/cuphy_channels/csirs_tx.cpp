@@ -177,7 +177,12 @@ CsirsTx::CsirsTx(cuphyCsirsStatPrms_t const* pStatPrms, cuphyStatus_t* pStatus) 
     // Allocate workspace buffers and update relevant host/device pointers
     workspace_offsets[0] = 0; // unchanged
     updateWorkspaceOffsets(maxCellsPerSlot, CUPHY_CSIRS_MAX_NUM_PARAMS * maxCellsPerSlot);
+#if defined(__HIP_PLATFORM_AMD__)
+    m_stagingStride = round_up_to_next<size_t>(workspace_offsets[N_CSIRS_COMPONENTS], 16);
+    h_workspace = make_unique_pinned<uint8_t>(m_stagingStride * stagingSlots);
+#else
     h_workspace = make_unique_pinned<uint8_t>(workspace_offsets[N_CSIRS_COMPONENTS]);
+#endif
     d_workspace = make_unique_device<uint8_t>(workspace_offsets[N_CSIRS_COMPONENTS], &memory_footprint);
     updateWorkspacePtrs();
 
@@ -212,23 +217,34 @@ void CsirsTx::updateWorkspaceOffsets(int cells, int nRrcParams)
 
 void CsirsTx::updateWorkspacePtrs()
 {
-    // The *_params pointers are updated once during CSIRS-TX creation and not here
+    auto* host = h_workspace.get();
+#if defined(__HIP_PLATFORM_AMD__)
+    host += m_uploadSlot * m_stagingStride;
+    h_params = reinterpret_cast<CsirsParams*>(host + workspace_offsets[0]);
+#endif
 
-    h_offsets = (uint32_t*)(h_workspace.get() + workspace_offsets[1]);
+    h_offsets = (uint32_t*)(host + workspace_offsets[1]);
     d_offsets = (uint32_t*)(d_workspace.get() + workspace_offsets[1]);
 
-    h_cell_tensor_addr = (__half2**)(h_workspace.get() + workspace_offsets[2]);
+    h_cell_tensor_addr = (__half2**)(host + workspace_offsets[2]);
     d_cell_tensor_addr = (__half2**)(d_workspace.get() + workspace_offsets[2]);
 
-    h_cell_tensor_REs = (uint16_t*)(h_workspace.get() + workspace_offsets[3]);
+    h_cell_tensor_REs = (uint16_t*)(host + workspace_offsets[3]);
     d_cell_tensor_REs = (uint16_t*)(d_workspace.get() + workspace_offsets[3]);
 
-    h_pmw_params = (cuphyCsirsPmWOneLayer_t*)(h_workspace.get() + workspace_offsets[4]);
+    h_pmw_params = (cuphyCsirsPmWOneLayer_t*)(host + workspace_offsets[4]);
     d_pmw_params = (cuphyCsirsPmWOneLayer_t*)(d_workspace.get() + workspace_offsets[4]);
 }
 
 CsirsTx::~CsirsTx()
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    for (unsigned slot = 0; slot < stagingSlots; ++slot)
+    {
+        if (m_uploadPending[slot])
+            CUDA_CHECK_NO_THROW(cudaEventSynchronize(m_uploadDone[slot].handle()));
+    }
+#endif
     CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_graph));
     CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_graphExec));
 }
@@ -374,6 +390,15 @@ cuphyStatus_t CsirsTx::expandParameters(cuphyCsirsDynPrms_t* dyn_params,
         NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT, "expandParameters() got cuphyCsirsDynPrms_t nullptr!");
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // An in-flight upload retains its own pinned source until its event.
+    if (m_uploadPending[m_uploadSlot])
+    {
+        m_uploadDone[m_uploadSlot].synchronize();
+        m_uploadPending[m_uploadSlot] = false;
+    }
+#endif
 
     //printCsirsConfig<fmtlog::DBG>(*static_params, *dyn_params);
     numCells = dyn_params->nCells;
@@ -562,7 +587,19 @@ cuphyStatus_t CsirsTx::expandParameters(cuphyCsirsDynPrms_t* dyn_params,
     h_offsets[numParams] = offset;
 
 #if defined(__HIP_PLATFORM_AMD__)
-    CUDA_CHECK(cuphyHipMappedUpload(d_workspace.get(),h_workspace.get(),workspace_offsets[N_CSIRS_COMPONENTS],cuda_strm));
+    const auto* uploadSource = h_workspace.get() + m_uploadSlot * m_stagingStride;
+    CUDA_CHECK(cuphyHipMappedUpload(d_workspace.get(), uploadSource, workspace_offsets[N_CSIRS_COMPONENTS], cuda_strm));
+    try
+    {
+        m_uploadDone[m_uploadSlot].record(cuda_strm);
+    }
+    catch (...)
+    {
+        CUDA_CHECK_NO_THROW(cudaStreamSynchronize(cuda_strm));
+        throw;
+    }
+    m_uploadPending[m_uploadSlot] = true;
+    m_uploadSlot = (m_uploadSlot + 1) % stagingSlots;
 #else
     CUDA_CHECK(cudaMemcpyAsync(d_workspace.get(), h_workspace.get(), workspace_offsets[N_CSIRS_COMPONENTS], cudaMemcpyHostToDevice, cuda_strm));
 #endif

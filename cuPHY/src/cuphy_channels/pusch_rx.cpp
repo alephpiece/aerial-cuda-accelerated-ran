@@ -21,6 +21,7 @@
 #include "pusch_utils.hpp"
 #if defined(__HIP_PLATFORM_AMD__)
 #include "pusch_initialization.hpp"
+#include "mapped_upload.hpp"
 #endif
 #include "cuphy.hpp"
 #include "cuphy_api.h"
@@ -33,6 +34,9 @@
 #include "hdf5hpp.hpp"
 
 #include "ch_est/chest_factory.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "ch_est/ch_est_types.hpp"
+#endif
 #include "ch_est/ch_est_utils.hpp"
 
 #include "pucch_receiver/rm_decoder.hpp"
@@ -4685,6 +4689,62 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
     //----------------------------------------------------------------------------------
     // Move data from CPU to GPU
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // updateInputBuf packs the current slot's entries at the start of the
+    // preallocated input storage. Transfer the live region, including padding.
+    size_t dynBytes = m_kernelDynDescr.byteCount();
+    if (m_nUciUes == 0 && m_nCsi2Ues == 0 && !m_earlyHarqModeEnabled)
+    {
+        // With no UCI, the stream and graph launches use only the front-end
+        // descriptors and the active UE group entries in the last array.
+        const auto* groups = m_kernelDynDescr.getCpuStartAddrs()[PUSCH_FRONT_END_PARAMS];
+        dynBytes = static_cast<size_t>(groups - m_kernelDynDescr.cpuPtr()) +
+                   m_cuphyPuschCellGrpDynPrm.nUeGrps * sizeof(cuphyPuschRxUeGrpPrms_t);
+    }
+    const bool sparseChEst = dynBytes < m_kernelDynDescr.byteCount() &&
+        !m_subSlotProcessingFrontLoadedDmrsEnabled && !m_cudaGraphModeEnabled &&
+        !m_chEstSettings.puschrxChestFactorySettingsFilename &&
+        m_chEstSettings.chEstAlgo != PUSCH_CH_EST_ALGO_TYPE_RKHS;
+    if (sparseChEst)
+    {
+        using Chest = ch_est::puschRxChEstDynDescr_t;
+        constexpr size_t head = offsetof(Chest, rkhsUeGrpPrms);
+        constexpr size_t tail = offsetof(Chest, nSymPreSubSlotWaitKernel);
+        static_assert(CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST *
+                      CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS * 2 + 1 <= CuphyHipUploadRanges::capacity);
+        const auto& addresses = m_kernelDynDescr.getCpuStartAddrs();
+        const auto* base = m_kernelDynDescr.cpuPtr();
+        CuphyHipUploadRanges upload{};
+        upload.inputDst = m_h2dBuffer.gpuPtr();
+        upload.inputSrc = m_h2dBuffer.cpuPtr();
+        upload.inputSize = m_h2dBuffer.getSizeBytes();
+        const unsigned chestConfigs = m_chEstSettings.chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST
+            ? CUPHY_PUSCH_RX_CH_EST_MULTISTAGE_MMSE_N_MAX_HET_CFGS
+            : CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS;
+        for (unsigned time = 0; time < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++time)
+        {
+            const auto start = static_cast<uint32_t>(addresses[PUSCH_CH_EST + time] - base);
+            for (unsigned config = 0; config < chestConfigs; ++config)
+            {
+                const auto offset = static_cast<uint32_t>(start + config * sizeof(Chest));
+                upload.ranges[upload.count++] = {offset, static_cast<uint32_t>(head)};
+                upload.ranges[upload.count++] = {static_cast<uint32_t>(offset + tail),
+                                                 static_cast<uint32_t>(sizeof(Chest) - tail)};
+            }
+        }
+        const auto offset = static_cast<uint32_t>(addresses[PUSCH_NOISE_INTF_EST] - base);
+        upload.ranges[upload.count++] = {offset, static_cast<uint32_t>(dynBytes - offset)};
+        CUDA_CHECK_EXCEPTION(cuphyHipMappedUploadRanges(m_kernelDynDescr.gpuPtr(),
+                                                          m_kernelDynDescr.cpuPtr(), upload, phase1Stream));
+    }
+    else
+    {
+        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(m_h2dBuffer.gpuPtr(), m_h2dBuffer.cpuPtr(),
+                                            m_h2dBuffer.getSizeBytes(), cudaMemcpyHostToDevice, phase1Stream));
+        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(m_kernelDynDescr.gpuPtr(), m_kernelDynDescr.cpuPtr(),
+                                            dynBytes, cudaMemcpyHostToDevice, phase1Stream));
+    }
+#else
     const int batched_copy_config = batchedMemcpyHelperTarget::H2D_SETUP;
     if(m_batchedMemcpyHelper[batched_copy_config].useBatchedMemcpy())
     {
@@ -4713,6 +4773,8 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
             m_kernelDynDescr.asyncCpuToGpuCpy(phase1Stream);
         }
     }
+
+#endif
 
 #if defined(__HIP_PLATFORM_AMD__)
     // Prepare address translations while descriptor transfers are in flight.

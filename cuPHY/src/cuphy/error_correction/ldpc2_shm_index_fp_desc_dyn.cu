@@ -303,6 +303,98 @@ void ldpc2_BG1_shm_index_fp_desc_dyn_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_lo
     }
 }
 
+#if defined(__gfx936__)
+namespace
+{
+struct Bg2Row
+{
+    uint8_t degree;
+    bool synchronize;
+};
+
+template<int Row>
+constexpr Bg2Row bg2_row()
+{
+    return {row_degree<2, Row>::value, row_seq_sync<2, Row>::value};
+}
+
+__device__ __constant__ Bg2Row bg2Rows[] = {
+    bg2_row<0>(), bg2_row<1>(), bg2_row<2>(), bg2_row<3>(), bg2_row<4>(), bg2_row<5>(),
+    bg2_row<6>(), bg2_row<7>(), bg2_row<8>(), bg2_row<9>(), bg2_row<10>(), bg2_row<11>(),
+    bg2_row<12>(), bg2_row<13>(), bg2_row<14>(), bg2_row<15>(), bg2_row<16>(), bg2_row<17>(),
+    bg2_row<18>(), bg2_row<19>(), bg2_row<20>(), bg2_row<21>(), bg2_row<22>(), bg2_row<23>(),
+    bg2_row<24>(), bg2_row<25>(), bg2_row<26>(), bg2_row<27>(), bg2_row<28>(), bg2_row<29>(),
+    bg2_row<30>(), bg2_row<31>(), bg2_row<32>(), bg2_row<33>(), bg2_row<34>(), bg2_row<35>(),
+    bg2_row<36>(), bg2_row<37>(), bg2_row<38>(), bg2_row<39>(), bg2_row<40>(), bg2_row<41>(),
+};
+
+template<int LikeRow>
+__device__ __forceinline__ void bg2_process_row(
+    const cuphyLDPCDecodeConfigDesc_t& cfg, const app_loc_t<2>::bg_desc_t& graph,
+    c2v_storage_t* state, int pair, int sharedOffset, bool initialize)
+{
+    constexpr int Degree = row_degree<2, LikeRow>::value;
+    int addresses[Degree];
+    word_t values[app_num_words<__half, 2, LikeRow>::value];
+    const int lane = threadIdx.x;
+#pragma unroll
+    for (int edge = 0; edge < Degree; ++edge)
+    {
+        const auto& node = graph.nodes[pair + edge / 2];
+        const unsigned wrap = (node.wrap_index >> (16 * (edge & 1))) & 0xffffu;
+        const int base = (edge & 1) ? node.col_Z_shift_high : node.col_Z_shift_low;
+        addresses[edge] = base + 2 * (lane + (lane >= wrap ? 0 : cfg.Z));
+    }
+
+    c2v_storage_t message;
+    if (initialize)
+        message.init();
+    else
+        message = c2v_storage_t(state);
+
+    using Processor = C2V_row_proc<__half, 2, cC2V_all_row_map_t, app_loader, app_writer>;
+    Processor processor;
+    processor.template process_row<LikeRow>(cfg, values, addresses, message, sharedOffset);
+    message.store(state);
+}
+
+__device__ void bg2_decode_rows(char* shared, const cuphyLDPCDecodeConfigDesc_t& cfg,
+                                const app_loc_t<2>::bg_desc_t& graph)
+{
+    const int sharedOffset = static_cast<int>(__cvta_generic_to_shared(shared));
+    const int appBytes = cfg.Z * (10 + cfg.num_parity_nodes) * sizeof(__half);
+    const int appPadded = round_up_to_next(appBytes, static_cast<int>(alignof(c2v_storage_t)));
+    auto* stateBase = reinterpret_cast<c2v_storage_t*>(shared + appPadded) + threadIdx.x;
+
+#pragma unroll 1
+    for (int iteration = 0; iteration < cfg.max_iterations; ++iteration)
+    {
+        int pair = 0;
+#pragma unroll 1
+        for (int row = 0; row < cfg.num_parity_nodes; ++row)
+        {
+            const Bg2Row layout = bg2Rows[row];
+            auto* state = stateBase + row * cfg.Z;
+            const bool initialize = iteration == 0;
+            // Rows 0–3 update every edge. Later rows have an isolated edge.
+            switch (layout.degree + (row >= 4 ? 16 : 0))
+            {
+            case 8:  bg2_process_row<0>(cfg, graph, state, pair, sharedOffset, initialize); break;
+            case 10: bg2_process_row<1>(cfg, graph, state, pair, sharedOffset, initialize); break;
+            case 19: bg2_process_row<22>(cfg, graph, state, pair, sharedOffset, initialize); break;
+            case 20: bg2_process_row<4>(cfg, graph, state, pair, sharedOffset, initialize); break;
+            case 21: bg2_process_row<9>(cfg, graph, state, pair, sharedOffset, initialize); break;
+            case 22: bg2_process_row<5>(cfg, graph, state, pair, sharedOffset, initialize); break;
+            }
+            pair += (layout.degree + 1) / 2;
+            if (layout.synchronize || row + 1 == cfg.num_parity_nodes)
+                __syncthreads();
+        }
+    }
+}
+} // namespace
+#endif
+
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG2_shm_index_fp_desc_dyn_tb()
 // Base graph 2 kernel, transport block interface
@@ -326,6 +418,9 @@ void ldpc2_BG2_shm_index_fp_desc_dyn_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_lo
 
     //------------------------------------------------------------------
     // Perform iterations
+#if defined(__gfx936__)
+    bg2_decode_rows(smem, decodeDesc.config, bgdesc);
+#else
     kernel_config_t::sched_t sched(smem,
                                    decodeDesc.config,
                                    bgdesc,
@@ -335,6 +430,7 @@ void ldpc2_BG2_shm_index_fp_desc_dyn_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_lo
     {
         sched.do_iteration();
     }
+#endif
 
     //------------------------------------------------------------------
     // Write hard output based on APP values

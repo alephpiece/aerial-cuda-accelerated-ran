@@ -23,6 +23,7 @@
 #include "cuphy.hpp"
 #include "util.hpp"
 #include "csirs/csirs.hpp"
+#include <array>
 #include <iostream>
 #include <cstdlib>
 #include <string>
@@ -116,6 +117,16 @@ private:
     // overprovisioned one with descriptors.
     cuphy::unique_device_ptr<uint8_t> d_workspace;
     cuphy::unique_pinned_ptr<uint8_t> h_workspace;
+#if defined(__HIP_PLATFORM_AMD__)
+    static constexpr unsigned stagingSlots = 4;
+    std::array<cuphy::event, stagingSlots> m_uploadDone{
+        cuphy::event(cudaEventDisableTiming), cuphy::event(cudaEventDisableTiming),
+        cuphy::event(cudaEventDisableTiming), cuphy::event(cudaEventDisableTiming)};
+    std::array<bool, stagingSlots> m_uploadPending{};
+    unsigned m_uploadSlot = 0;
+    size_t m_stagingStride = 0;
+#endif
+
 
     // Pointers to host or device buffers within h_workspace  or d_workspace respectively
 

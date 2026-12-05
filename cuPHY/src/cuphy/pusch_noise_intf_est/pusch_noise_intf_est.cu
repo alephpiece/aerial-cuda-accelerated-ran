@@ -1141,7 +1141,16 @@ __device__ void cholFactorInv(uint32_t                                          
            uint8_t  DMRS_SYMBOL_IDX,               // the index of DMRS symbol to be processed
            uint8_t  nRxAnt>                        // # of rx antennas if known at build time and same for all blocks,
                                                    // or <= 0 to support generic or varying antennas counts
- __global__ __launch_bounds__(768,2) void noiseIntfEstNoDftSOfdmKernel(const __grid_constant__ puschRxNoiseIntfEstDynDescr_t dynDescr)
+ __global__
+#if defined(__gfx936__)
+ // The specialized kernel's antenna count and PRBs per CTA are fixed by
+ // noiseIntfEstLaunchGeo. Use that geometry to avoid reserving registers
+ // for an unrelated 64-antenna CTA.
+ __launch_bounds__((nRxAnt == 0 ? 768 : nRxAnt * CUPHY_N_TONES_PER_PRB * N_PRB_PER_THRD_BLK), 1)
+#else
+ __launch_bounds__(768, 2)
+#endif
+ void noiseIntfEstNoDftSOfdmKernel(const __grid_constant__ puschRxNoiseIntfEstDynDescr_t dynDescr)
  {
     if constexpr (nRxAnt <= 0) {
         const uint32_t ueGrpIdx  = blockIdx.y;

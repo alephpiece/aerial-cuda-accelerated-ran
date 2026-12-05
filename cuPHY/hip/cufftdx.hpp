@@ -75,6 +75,70 @@ template<class Config> struct block_fft {
     static constexpr bool requires_workspace = false;
     inline static const dim3 block_dim = dim3(threads_per_fft, ffts_per_block, 1);
 
+    __device__ void execute_radix4(value_type (&data)[storage_size], void* shared) const {
+#if defined(__gfx936__)
+        if constexpr (fft_size <= 1024 && std::is_same_v<scalar_type, float>) {
+            auto* base = reinterpret_cast<value_type*>(shared) + threadIdx.y * fft_size;
+            constexpr unsigned log2n = __builtin_ctz(fft_size);
+            const float sign = traits::direction == fft_direction::inverse ? 1.0f : -1.0f;
+            const auto rotate = [sign](value_type value, unsigned index) {
+                const float2 twiddle = cuphy_fft_twiddles[index];
+                const float sine = sign * twiddle.y;
+                return value_type{value.x * twiddle.x - value.y * sine,
+                                  value.x * sine + value.y * twiddle.x};
+            };
+            const auto sum = [](value_type a, value_type b) { return value_type{a.x + b.x, a.y + b.y}; };
+            const auto diff = [](value_type a, value_type b) { return value_type{a.x - b.x, a.y - b.y}; };
+#pragma unroll
+            for (unsigned i = 0; i < storage_size; ++i)
+                base[reverse_bits(threadIdx.x + i * threads_per_fft, log2n)] = data[i];
+            __syncthreads();
+
+            for (unsigned step = 0; step + 1 < log2n; step += 2) {
+                const unsigned half = 1u << step;
+                const unsigned groupSize = 4 * half;
+                const unsigned twiddleStride = 1024 / groupSize;
+                for (unsigned work = threadIdx.x; work < fft_size / 4; work += threads_per_fft) {
+                    const unsigned k = work & (half - 1);
+                    const unsigned aidx = (work - k) * 4 + k;
+                    const unsigned bidx = aidx + half;
+                    const unsigned cidx = bidx + half;
+                    const unsigned didx = cidx + half;
+                    const auto a = base[aidx];
+                    const auto b = rotate(base[bidx], 2 * k * twiddleStride);
+                    const auto c = base[cidx];
+                    const auto d = rotate(base[didx], 2 * k * twiddleStride);
+
+                    const auto ab0 = sum(a,b);
+                    const auto ab1 = diff(a,b);
+                    const auto cd0 = rotate(sum(c,d), k * twiddleStride);
+                    const auto cd1 = rotate(diff(c,d), (k + half) * twiddleStride);
+                    base[aidx] = sum(ab0,cd0);
+                    base[cidx] = diff(ab0,cd0);
+                    base[bidx] = sum(ab1,cd1);
+                    base[didx] = diff(ab1,cd1);
+                }
+                __syncthreads();
+            }
+            if constexpr (log2n % 2 != 0) {
+                for (unsigned k = threadIdx.x; k < fft_size / 2; k += threads_per_fft) {
+                    const auto a = base[k];
+                    const auto b = rotate(base[k + fft_size / 2], k * (1024 / fft_size));
+                    base[k] = sum(a,b);
+                    base[k + fft_size / 2] = diff(a,b);
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (unsigned i = 0; i < storage_size; ++i)
+                data[i] = base[threadIdx.x + i * threads_per_fft];
+            __syncthreads();
+            return;
+        }
+#endif
+        execute(data, shared);
+    }
+
     __device__ void execute(value_type (&data)[storage_size], void* shared) const {
         auto* base = reinterpret_cast<value_type*>(shared) + threadIdx.y * fft_size;
         unsigned log2n = 0;

@@ -1,4 +1,5 @@
 #include "mapped_copy.hpp"
+#include "mapped_upload.hpp"
 #include <array>
 #include <mutex>
 #include <cstdint>
@@ -181,4 +182,80 @@ hipError_t cuphyHipMappedUpload(void* dst,const void* src,size_t size,hipStream_
     Batch batch{};batch.count=1;batch.copies[0]={static_cast<unsigned char*>(dst),static_cast<const unsigned char*>(mapped),size};
     void* arguments[]={&batch};
     return hipModuleLaunchKernel(function,1,1,1,64,1,1,0,stream,arguments,nullptr);
+}
+
+namespace
+{
+__global__ void upload_ranges(unsigned char* dst, const unsigned char* src, CuphyHipUploadRanges batch)
+{
+    CuphyHipUploadRanges::Range range;
+    if (blockIdx.x == batch.count)
+    {
+        range = {0, static_cast<uint32_t>(batch.inputSize)};
+        dst = static_cast<unsigned char*>(batch.inputDst);
+        src = static_cast<const unsigned char*>(batch.inputSrc);
+    }
+    else
+    {
+        range = batch.ranges[blockIdx.x];
+        dst += range.offset;
+        src += range.offset;
+    }
+    const size_t thread = threadIdx.x + blockDim.x * blockIdx.y;
+    const size_t threads = blockDim.x * gridDim.y;
+    if ((range.offset & 15u) == 0)
+    {
+        const size_t aligned = range.size & ~size_t{15};
+        for (size_t offset = thread * 16; offset < aligned; offset += threads * 16)
+            *reinterpret_cast<uint4*>(dst + offset) = *reinterpret_cast<const uint4*>(src + offset);
+        for (size_t offset = aligned + thread; offset < range.size; offset += threads)
+            dst[offset] = src[offset];
+    }
+    else
+    {
+        for (size_t offset = thread; offset < range.size; offset += threads)
+            dst[offset] = src[offset];
+    }
+}
+}
+
+hipError_t cuphyHipMappedUploadRanges(void* dst, const void* src,
+                                     const CuphyHipUploadRanges& batch, hipStream_t stream)
+{
+    if (!batch.count)
+        return hipSuccess;
+    if (!dst || !src || batch.count > CuphyHipUploadRanges::capacity)
+        return hipErrorInvalidValue;
+    void* mapped = nullptr;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(dst) |
+                           reinterpret_cast<uintptr_t>(src)) & 15u) == 0;
+    void* inputMapped = nullptr;
+    const bool inputAligned = ((reinterpret_cast<uintptr_t>(batch.inputDst) |
+                                reinterpret_cast<uintptr_t>(batch.inputSrc)) & 15u) == 0;
+    if (aligned && inputAligned && hipHostGetDevicePointer(&mapped, const_cast<void*>(src), 0) == hipSuccess && mapped &&
+        (!batch.inputSize ||
+         (hipHostGetDevicePointer(&inputMapped, const_cast<void*>(batch.inputSrc), 0) == hipSuccess && inputMapped)))
+    {
+        auto mappedBatch = batch;
+        mappedBatch.inputSrc = inputMapped;
+        hipLaunchKernelGGL(upload_ranges, dim3(batch.count + (batch.inputSize != 0), 8), dim3(128), 0, stream,
+                           static_cast<unsigned char*>(dst), static_cast<const unsigned char*>(mapped), mappedBatch);
+        return hipGetLastError();
+    }
+    if (batch.inputSize)
+    {
+        auto status = hipMemcpyAsync(batch.inputDst, batch.inputSrc, batch.inputSize, hipMemcpyHostToDevice, stream);
+        if (status != hipSuccess)
+            return status;
+    }
+    for (unsigned i = 0; i < batch.count; ++i)
+    {
+        const auto range = batch.ranges[i];
+        auto status = hipMemcpyAsync(static_cast<unsigned char*>(dst) + range.offset,
+                                     static_cast<const unsigned char*>(src) + range.offset,
+                                     range.size, hipMemcpyHostToDevice, stream);
+        if (status != hipSuccess)
+            return status;
+    }
+    return hipSuccess;
 }
