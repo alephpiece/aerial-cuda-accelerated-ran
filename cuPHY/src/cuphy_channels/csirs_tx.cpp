@@ -16,6 +16,9 @@
  */
 
 #include "csirs_tx.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "mapped_upload.hpp"
+#endif
 #include "cuphy_internal.h"
 #include "utils.cuh"
 
@@ -165,6 +168,9 @@ CsirsTx::CsirsTx(cuphyCsirsStatPrms_t const* pStatPrms, cuphyStatus_t* pStatus) 
     cuphyCsirsKernelSelect(&m_genCsirsScramblingLaunchCfg, &m_genCsirsTfSignalLaunchCfg, 0);
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__)
+    CUDA_CHECK(cuphyHipPrepareMappedUpload());
+#endif
     // Allocate buffer for scrambling sequence computed on the GPU
     d_goldSeq = make_unique_device<uint8_t>(CUPHY_CSIRS_MAX_NUM_PARAMS * maxCellsPerSlot * OFDM_SYMBOLS_PER_SLOT * round_up_to_next<int>(Ng, 32) / 8, &memory_footprint);
 
@@ -555,7 +561,11 @@ cuphyStatus_t CsirsTx::expandParameters(cuphyCsirsDynPrms_t* dyn_params,
     // initialize last parameter with total threads which are needed on GPU
     h_offsets[numParams] = offset;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    CUDA_CHECK(cuphyHipMappedUpload(d_workspace.get(),h_workspace.get(),workspace_offsets[N_CSIRS_COMPONENTS],cuda_strm));
+#else
     CUDA_CHECK(cudaMemcpyAsync(d_workspace.get(), h_workspace.get(), workspace_offsets[N_CSIRS_COMPONENTS], cudaMemcpyHostToDevice, cuda_strm));
+#endif
     return CUPHY_STATUS_SUCCESS;
 }
 
@@ -569,15 +579,22 @@ void CsirsTx::createGraph()
     void* kernelParams[9] = {&arg, &arg, &arg, &arg, &arg, &arg, &arg, &arg, &arg}; //use max. number of kernel args for array size
     CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode3ParamsDriver, 3, &kernelParams[0]));
     CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode8ParamsDriver, 8, &kernelParams[0]));
+#if defined(__HIP_PLATFORM_AMD__)
+    m_genCsirsScramblingNode = nullptr;
+    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_genCsirsTfSignalNode,m_graph,nullptr,0,&m_emptyNode8ParamsDriver));
+#else
     CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_genCsirsScramblingNode, m_graph, nullptr, 0, &m_emptyNode3ParamsDriver));
     CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_genCsirsTfSignalNode, m_graph, &m_genCsirsScramblingNode, 1, &m_emptyNode8ParamsDriver));
+#endif
     // The 2nd arg of the first kernel is int but using void* (whose size is greater), so the code is more generalizable.
     // Same for the second kernel whose 3rd and 5th arguments are int and uint32_t respectively.
 }
 
 void CsirsTx::updateGraph()
 {
+#if !defined(__HIP_PLATFORM_AMD__)
     CU_CHECK_EXCEPTION_W_TAG(NVLOG_CSIRS, cuGraphExecKernelNodeSetParams(m_graphExec, m_genCsirsScramblingNode, &(m_genCsirsScramblingLaunchCfg.kernelNodeParamsDriver)));
+#endif
     CU_CHECK_EXCEPTION_W_TAG(NVLOG_CSIRS, cuGraphExecKernelNodeSetParams(m_graphExec, m_genCsirsTfSignalNode, &(m_genCsirsTfSignalLaunchCfg.kernelNodeParamsDriver)));
 }
 
@@ -631,6 +648,13 @@ void CsirsTx::setKernelParams()
 // Generate CSIRS symbols and map them to subcarriers
 cuphyStatus_t CsirsTx::run(const cudaStream_t& cuda_strm)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    // One-node graph: preserve stream ordering via an equivalent direct dispatch.
+    const char* native = std::getenv("CUPHY_HIP_NATIVE_GRAPH");
+    if(!m_cudaGraphModeEnabled || !native || native[0]!='1')
+        return launch_kernel(m_genCsirsTfSignalLaunchCfg.kernelNodeParamsDriver,cuda_strm)==CUDA_SUCCESS ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+#endif
+
     if(m_cudaGraphModeEnabled)
     {
         MemtraceDisableScope md; // Disable temporarily
@@ -644,6 +668,9 @@ cuphyStatus_t CsirsTx::run(const cudaStream_t& cuda_strm)
     }
     else
     {
+#if defined(__HIP_PLATFORM_AMD__)
+        CUresult e = launch_kernel(m_genCsirsTfSignalLaunchCfg.kernelNodeParamsDriver,cuda_strm);
+#else
         CUresult e = launch_kernel(m_genCsirsScramblingLaunchCfg.kernelNodeParamsDriver, cuda_strm);
         if(e != CUDA_SUCCESS)
         {
@@ -652,6 +679,7 @@ cuphyStatus_t CsirsTx::run(const cudaStream_t& cuda_strm)
         }
 
         e = launch_kernel(m_genCsirsTfSignalLaunchCfg.kernelNodeParamsDriver, cuda_strm);
+#endif
         if(e != CUDA_SUCCESS)
         {
             NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT, "Invalid argument for genCsirsTfSignalKernel launch.");

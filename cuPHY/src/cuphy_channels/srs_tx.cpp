@@ -250,6 +250,12 @@ void SrsTx::setKernelParams()
 
 cuphyStatus_t SrsTx::run(const cudaStream_t& cuda_strm) const
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    const char* native = std::getenv("CUPHY_HIP_NATIVE_GRAPH");
+    if(m_cudaGraphModeEnabled && (!native || native[0]!='1'))
+        return launch_kernel(m_genSrsTxLaunchCfg.kernelNodeParamsDriver,cuda_strm)==CUDA_SUCCESS ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+#endif
+
     if(m_cudaGraphModeEnabled)
     {
         MemtraceDisableScope md; // Disable temporarily

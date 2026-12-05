@@ -277,6 +277,15 @@ __global__ void genSrsTx(SrsTxParams* srstx_params, __half2** tfSignalArray)
 {
     
     uint8_t  nAntPorts               = srstx_params[blockIdx.x].nAntPorts;            //N_ap_SRS
+#if defined(__HIP_PLATFORM_AMD__)
+    uint8_t nSyms = srstx_params[blockIdx.x].nSyms;
+    if(!nSyms || !nAntPorts) return;
+    const unsigned linear = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+    const unsigned groups = unsigned(nSyms) * nAntPorts;
+    const unsigned group = linear % groups;
+    const unsigned worker = linear / groups;
+    const unsigned workers = (blockDim.x * blockDim.y * blockDim.z + groups - 1 - group) / groups;
+#else
     if(threadIdx.y >= nAntPorts)
     {
         return;
@@ -286,6 +295,7 @@ __global__ void genSrsTx(SrsTxParams* srstx_params, __half2** tfSignalArray)
     {
         return;
     }
+#endif
     __half2* tfSignal                = tfSignalArray[blockIdx.x];
     uint8_t  nRepetitions            = srstx_params[blockIdx.x].nRepetitions;         //R
     uint8_t  combSize                = srstx_params[blockIdx.x].combSize;             //K_TC
@@ -312,8 +322,18 @@ __global__ void genSrsTx(SrsTxParams* srstx_params, __half2** tfSignalArray)
     {
         csMax = 12;
     }
-    uint8_t idxSym     = threadIdx.x;
-    uint8_t idxAntPort = threadIdx.y;
+    
+#if defined(__HIP_PLATFORM_AMD__)
+uint8_t idxSym = group % nSyms;
+#else
+uint8_t idxSym     = threadIdx.x;
+#endif
+    
+#if defined(__HIP_PLATFORM_AMD__)
+uint8_t idxAntPort = group / nSyms;
+#else
+uint8_t idxAntPort = threadIdx.y;
+#endif
     
     // compute phase shift alpha
     float alpha = 2 * M_PI * static_cast<float>((cyclicShift + (csMax * idxAntPort)/nAntPorts) % csMax) / static_cast<float>(csMax);
@@ -424,7 +444,11 @@ __global__ void genSrsTx(SrsTxParams* srstx_params, __half2** tfSignalArray)
     float2 descrCode = {0, 0};
     float2 val = {0, 0};
     // compute r_bar and map ZC sequence to REs
+#if defined(__HIP_PLATFORM_AMD__)
+    for(uint16_t k = worker; k < M_sc_b_SRS; k+=workers)
+#else
     for(uint16_t k = threadIdx.z; k < M_sc_b_SRS; k+=blockDim.z)
+#endif
     {
         descrCode = gen_descrcode(M_sc_b_SRS, k, u, v);
         __sincosf(k*alpha, &rot.y, &rot.x);

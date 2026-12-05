@@ -1,3 +1,9 @@
+#if defined(__HIP_PLATFORM_AMD__)
+#include "packed_complex.hpp"
+#define CUPHY_SRS_COMPLEX_FMA cuphyHipPackedComplexFma
+#else
+#define CUPHY_SRS_COMPLEX_FMA __hcmadd
+#endif
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
@@ -1306,7 +1312,7 @@ inline __device__ void srsFilterMultiply(
             }
 
             const auto focc = foccBase[inputScIdx % FOCC_LENGTH];
-            est = __hcmadd(complex_conjmul(*w, focc), inputSignal, est);//__hadd2(est, complex_mul(complex_conjmul(*w, focc), inputSignal));
+            est = CUPHY_SRS_COMPLEX_FMA(complex_conjmul(*w, focc), inputSignal, est);//__hadd2(est, complex_mul(complex_conjmul(*w, focc), inputSignal));
             w++;
             srs++;
         }
@@ -1797,7 +1803,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
                 sigy              += __half2float(est2.x + est2.y);
 
                 est     = complex_mul(phase_half, est);
-                scRxEst = __hcmadd(focc, est, scRxEst); //__hadd2(scRxEst, complex_mul(focc, est));
+                scRxEst = CUPHY_SRS_COMPLEX_FMA(focc, est, scRxEst); //__hadd2(scRxEst, complex_mul(focc, est));
                 portIdx++;
             }
             sigEnergy[j] += sigy;
@@ -1985,7 +1991,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
        {
            __half2 phase_rotation = sh_phaseTable[csIdx * (nSrsScBlock + 1) + scIdx];
            __half2 rxSrs  = sh_rxSrs[antIdx * nSrsScBlock + scIdx];
-           accSumRxCs = __hcmadd(rxSrs, phase_rotation, accSumRxCs);
+           accSumRxCs = CUPHY_SRS_COMPLEX_FMA(rxSrs, phase_rotation, accSumRxCs);
        }
        float2 accSumRxCsFloat = __half22float2(accSumRxCs);
        float  accSumRxCsAbs2  = fmaf(accSumRxCsFloat.x, accSumRxCsFloat.x, accSumRxCsFloat.y * accSumRxCsFloat.y);

@@ -10,11 +10,12 @@ struct Batch { Copy copies[max_copies]; unsigned count; };
 
 // A single copy dispatch replaces many tiny SDMA submissions. Every byte is
 // copied unchanged; overlapping batches use the ordered runtime fallback.
-template<unsigned FixedCount> __global__ void copy_mapped_batch(Batch batch) {
+template<unsigned FixedCount, bool Parallel = false> __global__ void copy_mapped_batch(Batch batch) {
     const unsigned count = FixedCount ? FixedCount : batch.count;
-    const unsigned entry = threadIdx.x % count;
-    const unsigned worker = threadIdx.x / count;
-    const unsigned workers = (blockDim.x + count - 1 - entry) / count;
+    const unsigned linear = Parallel ? threadIdx.x + blockIdx.x * blockDim.x : threadIdx.x;
+    const unsigned entry = linear % count;
+    const unsigned worker = linear / count;
+    const unsigned workers = (blockDim.x * (Parallel ? gridDim.x : 1) + count - 1 - entry) / count;
     const Copy copy = batch.copies[entry];
     if (copy.size >= 16 && ((reinterpret_cast<uintptr_t>(copy.dst) |
                             reinterpret_cast<uintptr_t>(copy.src)) & 15u) == 0) {
@@ -45,9 +46,9 @@ template<unsigned FixedCount> __global__ void copy_mapped_batch(Batch batch) {
 }
 
 std::mutex function_mutex;
-std::array<std::array<hipFunction_t, 17>, 64> functions{};
+std::array<std::array<hipFunction_t, 18>, 64> functions{};
 
-hipError_t get_function(hipFunction_t& function, unsigned count = 0, int* current_device = nullptr) {
+hipError_t get_function(hipFunction_t& function, unsigned count = 0, int* current_device = nullptr, bool parallel = false) {
     int device;
     hipError_t status = hipGetDevice(&device);
     if (status != hipSuccess) return status;
@@ -55,10 +56,11 @@ hipError_t get_function(hipFunction_t& function, unsigned count = 0, int* curren
         return hipErrorInvalidDevice;
     if (current_device) *current_device = device;
     std::lock_guard<std::mutex> lock(function_mutex);
-    const unsigned variant = count <= 16 ? count : 0;
+    const unsigned variant = parallel ? 17 : (count <= 16 ? count : 0);
     if (!functions[device][variant]) {
         const void* symbol = nullptr;
         switch (variant) {
+        case 17: symbol = reinterpret_cast<const void*>(copy_mapped_batch<0, true>); break;
         case 0: symbol = reinterpret_cast<const void*>(copy_mapped_batch<0>); break;
         case 1: symbol = reinterpret_cast<const void*>(copy_mapped_batch<1>); break;
         case 2: symbol = reinterpret_cast<const void*>(copy_mapped_batch<2>); break;
@@ -101,7 +103,7 @@ hipError_t cuphyHipPreloadMappedCopy() {
         hipError_t status = get_function(function, count);
         if (status != hipSuccess) return status;
     }
-    return hipSuccess;
+    return get_function(function,0,nullptr,true);
 }
 
 hipError_t cuphyHipPrepareMappedCopy(cuphyHipMappedCopyCache& cache,
@@ -130,7 +132,7 @@ hipError_t cuphyHipMappedCopyBatch(void* const* dst, const void* const* src,
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) {
         if (sizes[i] && (!dst[i] || !src[i])) return hipErrorInvalidValue;
-        if (sizes[i] > 32768 || total > 32768 - sizes[i])
+        if (sizes[i] > 1048576 || total > 1048576 - sizes[i])
             return fallback(dst, src, sizes, count, stream);
         total += sizes[i];
         for (size_t j = 0; j < i; ++j) {
@@ -142,7 +144,7 @@ hipError_t cuphyHipMappedCopyBatch(void* const* dst, const void* const* src,
     }
     hipFunction_t function;
     int device;
-    hipError_t status = get_function(function, static_cast<unsigned>(count), &device);
+    hipError_t status = get_function(function, static_cast<unsigned>(count), &device, total > 32768);
     if (status != hipSuccess) return status;
     Batch batch{};
     batch.count = static_cast<unsigned>(count);
@@ -163,6 +165,20 @@ hipError_t cuphyHipMappedCopyBatch(void* const* dst, const void* const* src,
                           static_cast<const unsigned char*>(src[i]), sizes[i]};
     }
     void* arguments[] = {&batch};
-    return hipModuleLaunchKernel(function, 1, 1, 1, 64, 1, 1, 0,
+    return hipModuleLaunchKernel(function, total > 32768 ? 64 : 1, 1, 1, 64, 1, 1, 0,
                                  stream, arguments, nullptr);
+}
+
+hipError_t cuphyHipPrepareMappedUpload() { hipFunction_t f;return get_function(f,1); }
+hipError_t cuphyHipMappedUpload(void* dst,const void* src,size_t size,hipStream_t stream) {
+    if(!size)return hipSuccess;
+    if(!dst||!src)return hipErrorInvalidValue;
+    void* mapped=nullptr;
+    if(size>32768||hipHostGetDevicePointer(&mapped,const_cast<void*>(src),0)!=hipSuccess||!mapped)
+        return hipMemcpyAsync(dst,src,size,hipMemcpyHostToDevice,stream);
+    hipFunction_t function;auto status=get_function(function,1);
+    if(status!=hipSuccess)return status;
+    Batch batch{};batch.count=1;batch.copies[0]={static_cast<unsigned char*>(dst),static_cast<const unsigned char*>(mapped),size};
+    void* arguments[]={&batch};
+    return hipModuleLaunchKernel(function,1,1,1,64,1,1,0,stream,arguments,nullptr);
 }

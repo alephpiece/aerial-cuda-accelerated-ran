@@ -26,6 +26,9 @@
 #include "descrambling.cuh"
 
 using namespace descrambling;
+#if defined(__HIP_PLATFORM_AMD__)
+#include "gold_short.hpp"
+#endif
 
 namespace csirsTf
 {
@@ -57,7 +60,14 @@ __device__ void csirsTfSignalGenHelper(uint lenLKBarPrime, uint lenKPrime, Csirs
     //rho is 0.5f,1 or 3
     uint mPrime = floorf(idxRB * params.alpha) + kPrime + floorf(kBar * params.rho / 12.0f);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Same Gold word and bit positions as genScramblingKernel, evaluated here.
+    const uint32_t bit = 2 * mPrime;
+    const uint32_t seed = ((1u << 10) * (OFDM_SYMBOLS_PER_SLOT * params.idxSlotInFrame + l + 1) * (2 * params.scrambId + 1) + params.scrambId) & 0x7fffffff;
+    uint8_t gold_seq_value = cuphyHipGold32Short(seed, bit & ~31u) >> (bit & 31u);
+#else
     uint8_t gold_seq_value = goldSeq[l * Ng_elements + ((2 * mPrime) >> 3)] >> ((2 * mPrime) & 7);
+#endif
 
     const uint8_t enablePrcdBf = params.enablePrcdBf;
     uint16_t pmwPrmIdx         = 0xFFFF;
