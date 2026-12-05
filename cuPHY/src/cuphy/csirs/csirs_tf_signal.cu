@@ -299,8 +299,13 @@ void kernelSelectGenScrambling(cuphyGenScramblingLaunchCfg_t* pLaunchCfg,
 void kernelSelectGenCsirsTfSignal(cuphyGenCsirsTfSignalLaunchCfg_t* pLaunchCfg)
 {
     // kernel (only one kernel option for now)
+#if defined(__HIP_PLATFORM_AMD__)
+    if(pLaunchCfg->kernelNodeParamsDriver.func == nullptr)
+#endif
+    {
     void* kernelFunc = reinterpret_cast<void*>(genCsirsTfSignalKernel<__half2>);
     {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&pLaunchCfg->kernelNodeParamsDriver.func, kernelFunc));}
+    }
 
     // launch geometry
     uint32_t total_offsets = pLaunchCfg->totalNumThreadsLB;

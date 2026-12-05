@@ -462,6 +462,31 @@ __device__ __inline__ void xorBfly(thread_block const& thisThrdBlk, uint32_t nCo
 {
     uint32_t thrdIdxInBlk = thisThrdBlk.thread_rank();
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Same log2(N) XOR butterfly stages; coalesce the 32 independent bit
+    // updates in a word into integer XOR/shift instructions. CTA unchanged.
+    for(uint32_t size = 2; size <= nCodedBits; size <<= 1)
+    {
+        const uint32_t stride = size / 2;
+        if(thrdIdxInBlk < nCodedBits / 32)
+        {
+            if(stride < 32)
+            {
+                const uint32_t mask = stride == 1 ? 0x55555555u :
+                                      stride == 2 ? 0x33333333u :
+                                      stride == 4 ? 0x0f0f0f0fu :
+                                      stride == 8 ? 0x00ff00ffu : 0x0000ffffu;
+                const uint32_t word = pCodedWords[thrdIdxInBlk];
+                pCodedWords[thrdIdxInBlk] = word ^ ((word >> stride) & mask);
+            }
+            else if((thrdIdxInBlk & (stride / 32)) == 0)
+            {
+                pCodedWords[thrdIdxInBlk] ^= pCodedWords[thrdIdxInBlk + stride / 32];
+            }
+        }
+        __syncthreads();
+    }
+#else
     bool thrdEnable = (thrdIdxInBlk < nCodedBits / 2);
 
     // Need to operate at word granularity since atomicOr does not support bytewise Or
@@ -507,6 +532,7 @@ __device__ __inline__ void xorBfly(thread_block const& thisThrdBlk, uint32_t nCo
         }
 #endif
     }
+#endif
 }
 
 //--------------------------------------------------------------------------------------------------------
@@ -855,7 +881,12 @@ __device__ void encode(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxBits
         }
 
         // Assemble information and parity bits into coded words
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t packed = __ballot_sync(FULL_WARP_ACTIVE_BMSK, pred);
+        if(thrdIdxInTile == 0) pCodedWords[tileIdx] = packed;
+#else
         pCodedWords[tileIdx] = __ballot_sync(FULL_WARP_ACTIVE_BMSK, pred);
+#endif
     }
 
     // Wait for all encoded words to be computed
@@ -901,7 +932,15 @@ __device__ void rateMatch(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxB
 
         uint32_t srcBitPos = interleavedBitPos;
         uint32_t dstBitPos = thrdIdxInBlk;
+#if defined(__HIP_PLATFORM_AMD__)
+        // One logical warp owns a complete destination word. Ballot packs
+        // precisely the same 32 permuted bits, avoiding contended bit atomics.
+        uint32_t packed = __ballot_sync(FULL_WARP_ACTIVE_BMSK, getBit(pInCodedWords, srcBitPos));
+        if((thrdIdxInBlk & 31u) == 0)
+            pInterleavedCodedWords[dstBitPos >> 5] = packed;
+#else
         atomicMoveBit(pInCodedWords, srcBitPos, pInterleavedCodedWords, dstBitPos);
+#endif
                 
 #ifdef ENABLE_DEBUG
         printf("polarRateMatch Wr: dstBitPos %d, dstByteIdx %d, dstWordIdx %d\n", srcBitPos, getBitPosByteIdx(dstBitPos), getBitPosWordIdx(dstBitPos));
@@ -963,7 +1002,13 @@ __device__ void rateMatch(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxB
             // nTxRemBits is expected to be < 8bits (if > 8 bits, it would already be moved by the byte
             // movement section above)
             uint8_t bmsk     = (1U << nTxRemBits) - 1;
+#if defined(__HIP_PLATFORM_AMD__)
+            // Match the word/byte repetition above for a final partial byte.
+            // The upstream index can extend beyond the interleaved codeword.
+            pTxBits[byteIdx] = pInterleavedCodedBits[byteIdx % nCodedBytes] & bmsk;
+#else
             pTxBits[byteIdx] = pInterleavedCodedBits[byteIdx] & bmsk;
+#endif
 
 #ifdef ENABLE_DEBUG
             printf("InterleavedCodedBits[%03d]: 0x%02x bmsk %0x08 startByteOffset %d nTxRemBytes %d\n", byteIdx, pInterleavedCodedBits[byteIdx], bmsk, startByteOffset, nTxRemBytes);
@@ -992,7 +1037,15 @@ __device__ void rateMatch(uint32_t nInfoBits, uint32_t nCodedBits, uint32_t nTxB
         {
             uint32_t srcBitPos = srcStartBitPos + thrdIdxInBlk;
             uint32_t dstBitPos = thrdIdxInBlk;
-            atomicMoveBit(pInterleavedCodedWords, srcBitPos, pTxWords, dstBitPos);            
+#if defined(__HIP_PLATFORM_AMD__)
+            const unsigned remaining = nTxBits - (thrdIdxInBlk & ~31u);
+            const uint32_t mask = remaining >= 32 ? 0xffffffffu : ((1u << remaining) - 1u);
+            const uint32_t packed = __ballot_sync(mask, getBit(pInterleavedCodedWords, srcBitPos));
+            if((thrdIdxInBlk & 31u) == 0)
+                pTxWords[dstBitPos >> 5] = (pTxWords[dstBitPos >> 5] & ~mask) | packed;
+#else
+            atomicMoveBit(pInterleavedCodedWords, srcBitPos, pTxWords, dstBitPos);
+#endif            
             // printf("polarRateMatch Rd: srcBitPos %d, srcByteIdx %d, srcWordIdx %d\n", srcBitPos, getBitPosByteIdx(srcBitPos), getBitPosWordIdx(srcBitPos));
         }
     }

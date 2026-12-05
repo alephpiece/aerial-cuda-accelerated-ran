@@ -278,5 +278,11 @@ public:
     srsChEstKernelArgs_t    m_kernelArgs;
     cuphySrsChEstAlgoType_t m_chEstAlgo;
     uint8_t m_chEstToL2NormalizationAlgo;
+#if defined(__HIP_PLATFORM_AMD__)
+    // Entry points belong to this estimator's device context and lifetime.
+    CUfunction m_mmseKernel = nullptr;
+    CUfunction m_rkhsKernel = nullptr;
+    CUfunction m_normalizationKernel = nullptr;
+#endif
 
 };

@@ -3406,7 +3406,13 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
 
         // kernel (only one kernel option for now)
         void* kernelFunc = reinterpret_cast<void*>(srsChEstKernel);
+#if defined(__HIP_PLATFORM_AMD__)
+       if(m_mmseKernel == nullptr)
+           {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_mmseKernel, kernelFunc));}
+       pLaunchCfg->kernelNodeParamsDriver.func = m_mmseKernel;
+#else
        {MemtraceDisableScope md;cudaGetFuncBySymbol(&pLaunchCfg->kernelNodeParamsDriver.func, kernelFunc);}
+#endif
 
         // populate kernel parameters
         CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = pLaunchCfg->kernelNodeParamsDriver;
@@ -3447,7 +3453,13 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
 
         // kernel
         void* kernelFunc = reinterpret_cast<void*>(srsRkhsChEstKernel);
+#if defined(__HIP_PLATFORM_AMD__)
+       if(m_rkhsKernel == nullptr)
+           {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_rkhsKernel, kernelFunc));}
+       pLaunchCfg->kernelNodeParamsDriver.func = m_rkhsKernel;
+#else
        {MemtraceDisableScope md;cudaGetFuncBySymbol(&pLaunchCfg->kernelNodeParamsDriver.func, kernelFunc);}
+#endif
 
         // populate kernel parameters
         CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = pLaunchCfg->kernelNodeParamsDriver;
@@ -3470,7 +3482,13 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
         dim3  grdDim(nSrsUes);
         dim3  blkDim(256);
         void* kernelFunc = reinterpret_cast<void*>(srsChEstNormalizationKernel);
+#if defined(__HIP_PLATFORM_AMD__)
+       if(m_normalizationKernel == nullptr)
+           {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_normalizationKernel, kernelFunc));}
+       pNormalizationLaunchCfg->kernelNodeParamsDriver.func = m_normalizationKernel;
+#else
        {MemtraceDisableScope md;cudaGetFuncBySymbol(&pNormalizationLaunchCfg->kernelNodeParamsDriver.func, kernelFunc);}
+#endif
         CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = pNormalizationLaunchCfg->kernelNodeParamsDriver;
         kernelNodeParamsDriver.blockDimX = blkDim.x;
         kernelNodeParamsDriver.blockDimY = blkDim.y;

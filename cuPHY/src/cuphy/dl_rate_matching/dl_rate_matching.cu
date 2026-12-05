@@ -1701,7 +1701,13 @@ fused_dl_rm_and_modulation(dlRateMatchingDescr_t* p_desc) {
                 }
             } else {
                 // Fallback for all Qm order other than 256-QAM and for 256-QAM !special_case cases
-                #pragma unroll 8
+                #if defined(__HIP_PLATFORM_AMD__)
+            // Keep the bit sequence unchanged; avoid replicating the large
+            // per-bit branch tree in gfx936 instruction memory.
+            #pragma unroll 1
+#else
+            #pragma unroll 8
+#endif
                 for (int bit_id = 0; bit_id < ELEMENT_SIZE; bit_id++) {
 
                     if (index < CB_Er) {
@@ -2144,7 +2150,13 @@ subsequent wrap around pass:
             int EdivQm_block_id = index / EdivQm_bits;
             int EdivQm_bit_id = index - (EdivQm_bits * EdivQm_block_id);
 
+            #if defined(__HIP_PLATFORM_AMD__)
+            // Keep the bit sequence unchanged; avoid replicating the large
+            // per-bit branch tree in gfx936 instruction memory.
+            #pragma unroll 1
+#else
             #pragma unroll 8
+#endif
             for (int bit_id = 0; bit_id < ELEMENT_SIZE; bit_id++) {
 
                 if (index < tmp_Er) {

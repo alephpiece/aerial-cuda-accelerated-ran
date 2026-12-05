@@ -157,6 +157,13 @@ CsirsTx::CsirsTx(cuphyCsirsStatPrms_t const* pStatPrms, cuphyStatus_t* pStatus) 
     // Set kernel functions to nullptr to ensure call to cudaFuncGetSymbol happens only once.
     // func of m_genCsirsTfSignalLaunchCfg not set as it's templated
     m_genCsirsScramblingLaunchCfg.kernelNodeParamsDriver.func = nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+    // This selector always uses the same half2 kernel. Resolve it once per
+    // channel, alongside the other fixed entry point, rather than per slot.
+    m_genCsirsTfSignalLaunchCfg.kernelNodeParamsDriver.func = nullptr;
+    m_genCsirsTfSignalLaunchCfg.totalNumThreadsLB = 0;
+    cuphyCsirsKernelSelect(&m_genCsirsScramblingLaunchCfg, &m_genCsirsTfSignalLaunchCfg, 0);
+#endif
 
     // Allocate buffer for scrambling sequence computed on the GPU
     d_goldSeq = make_unique_device<uint8_t>(CUPHY_CSIRS_MAX_NUM_PARAMS * maxCellsPerSlot * OFDM_SYMBOLS_PER_SLOT * round_up_to_next<int>(Ng, 32) / 8, &memory_footprint);

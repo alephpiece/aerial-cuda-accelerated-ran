@@ -245,6 +245,7 @@ def write_report(path, meta, cases, supplements):
         f' 生成时间  : {datetime.datetime.now(datetime.timezone.utc).isoformat()}',
         f' GPU       : 物理HCU {meta["device"]}，HIP可见设备0；BW100 gfx936 / Wave64',
         ' 性能策略  : high；结束后恢复原策略auto；无功耗上限修改或超频',
+        ' 运行环境  : ' + json.dumps(meta.get('runtime_environment', {}), ensure_ascii=False, sort_keys=True),
         f' 项目      : {meta["root"]}',
         f' Git HEAD  : {meta["head"]}，含已存在的未提交迁移和优化代码',
         f' 参考报告  : {meta["reference"]}',
@@ -392,7 +393,7 @@ def main():
         return
     args.logs.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    for key in ('ROCR_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'CUPHY_HIP_NATIVE_GRAPH',
+    for key in ('ROCR_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'HSA_CU_MASK', 'CUPHY_HIP_LDPC_GENERIC', 'CUPHY_HIP_NATIVE_GRAPH',
                 'CUPHY_HIP_LDPC_ALGO', 'CUPHY_HIP_LDPC_EARLY_STOP'):
         env.pop(key, None)
     env['HIP_VISIBLE_DEVICES'] = str(args.device)
@@ -400,6 +401,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     cases = reference_cases(args.reference)
     meta = dict(root=str(args.root), reference=str(args.reference), logs=str(args.logs), device=args.device,
+                runtime_environment={k: env[k] for k in ('HIP_ENABLE_DEFERRED_LOADING', 'HIP_MODULE_LOADING', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HSA_CU_MASK', 'HIP_GRAPH_ACCUMULATE_DISPATCH', 'HIP_GRAPH_USE_CMD_CACHE', 'HIP_KERNEL_BATCH_CEILING') if k in env},
                 head=run_capture(['git', '-C', str(args.root), 'rev-parse', 'HEAD']).strip(),
                 reference_sha256=hashlib.sha256(args.reference.read_bytes()).hexdigest(),
                 all_devices=run_capture(['hy-smi']),

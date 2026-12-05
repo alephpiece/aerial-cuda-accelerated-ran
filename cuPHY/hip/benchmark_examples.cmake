@@ -36,7 +36,10 @@ if(CUPHY_HIP_BENCHMARK_STDIO_LOG)
     get_property(benchmark_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
     foreach(target IN LISTS benchmark_targets)
         get_target_property(target_type ${target} TYPE)
-        if(target_type STREQUAL "EXECUTABLE" AND target MATCHES "^cuphy_hip_")
+        # The HDF5 structure scanner is a CPU-only utility and does not link
+        # the HIP or nvlog interfaces used by this forced benchmark header.
+        if(target_type STREQUAL "EXECUTABLE" AND target MATCHES "^cuphy_hip_"
+           AND NOT target STREQUAL "cuphy_hip_hdf5_scan")
             target_compile_options(${target} PRIVATE -include${HIP_ROOT}/benchmark_log.hpp)
         endif()
     endforeach()

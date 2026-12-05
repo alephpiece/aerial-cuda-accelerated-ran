@@ -62,11 +62,22 @@ __device__ __forceinline__ uint32_t cuphyHipActiveMask32() {
     return static_cast<uint32_t>(__activemask() >> cuphyHipWarpHalf());
 }
 __device__ __forceinline__ void cuphyHipSyncWarp32(uint32_t mask = 0xffffffffu) {
+#if defined(__gfx936__) && !defined(CUPHY_HIP_REFERENCE_WARP32)
+    // gfx936 executes each active Wave64 in lockstep. DTK's masked operation
+    // serializes the two logical warp masks in a waterfall loop. The native
+    // wave barrier supplies the same memory ordering without that loop.
+    __syncwarp();
+#else
     __syncwarp(cuphyHipWarpMask(mask));
+#endif
     return;
 }
 __device__ __forceinline__ uint32_t cuphyHipBallot32(uint32_t mask, int pred) {
+#if defined(__gfx936__) && !defined(CUPHY_HIP_REFERENCE_WARP32)
+    return static_cast<uint32_t>(__ballot(pred) >> cuphyHipWarpHalf()) & mask;
+#else
     return static_cast<uint32_t>(__ballot_sync(cuphyHipWarpMask(mask), pred) >> cuphyHipWarpHalf());
+#endif
 }
 __device__ __forceinline__ int cuphyHipAny32(uint32_t mask, int pred) {
     return (cuphyHipBallot32(mask, pred) & mask) != 0;
@@ -75,16 +86,32 @@ __device__ __forceinline__ int cuphyHipAll32(uint32_t mask, int pred) {
     return (cuphyHipBallot32(mask, pred) & mask) == mask;
 }
 template<class T> __device__ __forceinline__ T cuphyHipShuffle32(uint32_t m, T v, int lane, int width=32) {
+#if defined(__gfx936__) && !defined(CUPHY_HIP_REFERENCE_WARP32)
+    return __shfl(v, lane, width);
+#else
     return __shfl_sync(cuphyHipWarpMask(m), v, lane, width);
+#endif
 }
 template<class T> __device__ __forceinline__ T cuphyHipShuffleDown32(uint32_t m, T v, unsigned delta, int width=32) {
+#if defined(__gfx936__) && !defined(CUPHY_HIP_REFERENCE_WARP32)
+    return __shfl_down(v, delta, width);
+#else
     return __shfl_down_sync(cuphyHipWarpMask(m), v, delta, width);
+#endif
 }
 template<class T> __device__ __forceinline__ T cuphyHipShuffleUp32(uint32_t m, T v, unsigned delta, int width=32) {
+#if defined(__gfx936__) && !defined(CUPHY_HIP_REFERENCE_WARP32)
+    return __shfl_up(v, delta, width);
+#else
     return __shfl_up_sync(cuphyHipWarpMask(m), v, delta, width);
+#endif
 }
 template<class T> __device__ __forceinline__ T cuphyHipShuffleXor32(uint32_t m, T v, int lane, int width=32) {
+#if defined(__gfx936__) && !defined(CUPHY_HIP_REFERENCE_WARP32)
+    return __shfl_xor(v, lane, width);
+#else
     return __shfl_xor_sync(cuphyHipWarpMask(m), v, lane, width);
+#endif
 }
 template<class T> __device__ __forceinline__ uint32_t cuphyHipMatchAny32(uint32_t mask, T value) {
     const unsigned linear = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
