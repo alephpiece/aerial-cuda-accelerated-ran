@@ -21,6 +21,7 @@
 #include "cuphy_hdf5.hpp"
 #include "cuphy.hpp"
 #include "tensor_desc.hpp"
+#include "nvlog.hpp"
 
 #if !defined(PUCCH_RX_HPP_INCLUDED_)
 #define PUCCH_RX_HPP_INCLUDED_
@@ -311,7 +312,6 @@ private:
 };
 
 #endif // !defined(PUCCH_RX_HPP_INCLUDED_)
-
 
 
 

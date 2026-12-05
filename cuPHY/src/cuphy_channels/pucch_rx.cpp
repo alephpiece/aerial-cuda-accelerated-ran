@@ -540,8 +540,9 @@ PucchRx::PucchRx(cuphyPucchStatPrms_t const* pStatPrms, cudaStream_t strm) :
      memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE|MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
 #endif
 
-#if CUDART_VERSION < 11060
-     throw cuphy::cuda_driver_exception("Graph mode requires CUDA driver kernel node params which requires CUDA 11.0 or higher");
+#if !defined(__HIP_PLATFORM_AMD__) && CUDART_VERSION < 11060
+     throw cuphy::cuda_driver_exception(CUDA_ERROR_NOT_SUPPORTED,
+                                        "Graph mode requires CUDA driver kernel node params which requires CUDA 11.0 or higher");
 #endif
 
      if(m_nF0Ucis > 0)

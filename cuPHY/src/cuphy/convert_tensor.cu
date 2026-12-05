@@ -558,4 +558,3 @@ cuphyStatus_t convert_tensor_layout(const tensor_desc& dstTensorDesc,
     }
     return s;
 }
-

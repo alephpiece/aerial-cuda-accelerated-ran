@@ -29,7 +29,9 @@
 
 #include <functional>
 
+#if !defined(__HIP_PLATFORM_AMD__)
 #include <cuda/std/tuple>
+#endif
 
 #define _DEV_INLINE __device__ __forceinline__
 
@@ -804,5 +806,4 @@ void uciOnPuschSegLLRs1::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDesc
    dynDescrSizeBytes  = sizeof(uciOnPuschSegLLRs1DynDescr_t);
    dynDescrAlignBytes = alignof(uciOnPuschSegLLRs1DynDescr_t);
 }
-
 

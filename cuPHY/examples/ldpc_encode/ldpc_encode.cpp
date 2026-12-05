@@ -136,6 +136,8 @@ int main(int argc, char* argv[])
     int N_padding = (N % 32 != 0) * (32 - (N % 32));
     if(N != tEncodedData.dimensions()[0])
     {
+        fprintf(stderr, "LDPC reference shape mismatch: computed N=%d, reference N=%d\n",
+                N, tEncodedData.dimensions()[0]);
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,  "ERROR: the wrongly structured reference output: {} vs. {}", N, tEncodedData.dimensions()[0]);
         exit(1);
     }
@@ -180,6 +182,8 @@ int main(int argc, char* argv[])
     cuphyStatus_t status = cuphyLDPCEncodeGetDescrInfo(&desc_size, &alloc_size, max_UEs, &workspace_size);
     if(status != CUPHY_STATUS_SUCCESS)
     {
+        fprintf(stderr, "cuphySetupLDPCEncode failed with status %d (BG=%d Z=%d C=%d)\n",
+                static_cast<int>(status), BG, Z, C);
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "cuphyLDPCEncodeGetDescrInfo error {}", status);
     }
     cuphy::unique_device_ptr<uint8_t> d_ldpc_desc = make_unique_device<uint8_t>(desc_size);
@@ -218,6 +222,7 @@ int main(int argc, char* argv[])
 
     if(r != CUDA_SUCCESS)
     {
+        fprintf(stderr, "LDPC kernel launch failed with status %d\n", static_cast<int>(r));
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Invalid argument for LDPC kernel launch");
         exit(1);
     }
@@ -271,8 +276,12 @@ int main(int argc, char* argv[])
 
     if(k_error_word_count || n_error_word_count)
     {
+        fprintf(stderr, "LDPC mismatch: information_words=%d parity_words=%d\n",
+                k_error_word_count, n_error_word_count);
         exit(1);
     }
+
+    printf("LDPC reference comparison passed: BG=%d Z=%d C=%d N=%d\n", BG, Z, C, N);
 
     cudaEvent_t start, stop;
     cudaEventCreate(&start);

@@ -27,6 +27,68 @@ namespace cg = cooperative_groups;
 // ldpc
 namespace ldpc
 {
+#if defined(__HIP_PLATFORM_AMD__)
+// Give each padded shared word a single writer. The CUDA remainder-specific
+// loaders mix plain stores with atomic scatter into overlapping words (e.g.
+// Z=36), which is not a portable ordering guarantee on Wave64.
+template<unsigned Z>
+__device__ void load_encode_words(LDPC_output_t input, uint32_t* shared,
+                                  int cb, int kb, int input_words)
+{
+    constexpr unsigned words = (Z + 31) / 32;
+    auto read = [&](unsigned bit) {
+        unsigned w = bit / 32, shift = bit % 32;
+        uint32_t lo = input({int(w), cb});
+        uint32_t hi = w + 1 < input_words ? input({int(w + 1), cb}) : 0;
+        return __funnelshift_r(lo, hi, shift);
+    };
+    for(unsigned i = threadIdx.x; i < kb * words; i += blockDim.x)
+    {
+        unsigned node = i / words, word = i % words;
+        uint32_t value = read(node * Z + word * 32);
+        if constexpr(Z < 32)
+            value &= (1u << Z) - 1;
+        else if constexpr(Z % 32)
+            if(word == words - 1)
+                value = (value & ((1u << (Z % 32)) - 1)) | (read(node * Z) << (Z % 32));
+        shared[i] = value;
+    }
+    __syncthreads();
+}
+
+template<unsigned Z>
+__device__ void store_encode_words(LDPC_output_t output, const uint32_t* shared,
+                                   int cb, int nodes, bool puncture)
+{
+    constexpr unsigned words = (Z + 31) / 32;
+    unsigned skip = puncture ? 2 * Z : 0;
+    unsigned size = nodes * Z - skip;
+    for(unsigned i = threadIdx.x; i < (size + 31) / 32; i += blockDim.x)
+    {
+        uint32_t value = 0;
+        if constexpr(Z % 32 == 0)
+            value = shared[(i * 32 + skip) / 32];
+        else
+        {
+            unsigned written = 0;
+            while(written < 32 && i * 32 + written < size)
+            {
+                unsigned bit = i * 32 + written + skip;
+                unsigned node = bit / Z, pos = bit % Z;
+                unsigned count = min(32u - written, Z - pos);
+                const uint32_t* src = shared + node * words;
+                uint32_t part = __funnelshift_r(src[pos/32], src[(pos/32 + 1) % words], pos%32);
+                if(count < 32) part &= (1u << count) - 1;
+                value |= part << written;
+                written += count;
+            }
+        }
+        output({int(i), cb}) = value;
+    }
+    __syncthreads();
+}
+#endif
+
 template <uint32_t num_tdbv>
 inline __device__ uint32_t funnel_shifted_bits(const uint32_t       shift,
                                                const uint32_t       tdbv_id,
@@ -231,12 +293,16 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
     for(int c = blockIdx.x; c < C_in_word; c += gridDim.x)
     {
         // Step 1. Load a code block segment into the on-chip SMEM
+#if defined(__HIP_PLATFORM_AMD__)
+        load_encode_words<Z>(desc.input[blockIdx.y], info_vec, c, Kb, K_in_word);
+#else
         load_from_gmem_to_smem<DType, remainder>(Z,
                                                  desc.input[blockIdx.y],
                                                  info_vec,
                                                  c,
                                                  K_in_word,
                                                  block);
+#endif
 
         block_multiply_in_bit<DType, 0, false, Z>(BG,
                                                   0,
@@ -252,7 +318,7 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
         // the if-clause below.
         if(threadIdx.x < num_tdbv)
         {
-            uint32_t mask = __activemask(); // could also hardcode to ((1 << num_tdbv) - 1)
+            auto mask = __activemask(); // Preserve all lanes on a 64-lane HIP wave.
 
             DType d_temp[3];
             int   tdbv_id = threadIdx.x;
@@ -350,6 +416,9 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
         int N_in_word       = div_round_up(((Kb + num_rows - punctured_nodes) * Z), 32u); // LDPC's per CB size in uint32_t elements
 
         // Step 5. Store the resulting code block segment from the on-chip SMEM to GMEM
+#if defined(__HIP_PLATFORM_AMD__)
+        store_encode_words<Z>(desc.output[blockIdx.y], sbuf, c, Kb + num_rows, puncture);
+#else
         store_from_smem_to_gmem<DType, remainder>(Z,
                                                   num_tdbv,
                                                   desc.output[blockIdx.y],
@@ -358,6 +427,7 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
                                                   N_in_word,
                                                   puncture,
                                                   block);
+#endif
     }
 }
 
@@ -540,6 +610,14 @@ cuphyStatus_t CUPHYWINAPI cuphySetupLDPCEncode(cuphyLDPCEncodeLaunchConfig_t ldp
     int  C_in_word = h_input[0].layout().dimensions[1];
     dim3 blocks(C_in_word, desc.num_TBs, 1);
     dim3 block_size(ldpc::get_encode_cta_size(Z, num_rows), 1, 1);
+#if defined(__HIP_PLATFORM_AMD__)
+    // BW100 (gfx936) measurements across both base graphs, Z=2..384 and
+    // code-block batches of 1..256. The smallest lifting factor needs fewer
+    // threads when a large batch is resident; large Z benefits from 1024
+    // threads until the batch reaches 256 code blocks.
+    block_size.x = C_in_word >= 256 ? (Z == 2 ? 256 : 512) :
+                   (Z >= 288 ? 1024 : 512);
+#endif
 
     // We use a __grid_constant__ kernel parameter, so we pass the CPU descriptor and
     // its fields will be copied to constant memory.

@@ -365,6 +365,20 @@ decoder::decoder(const cuphy_i::context& ctx) :
 // decoder::choose_algo()
 int decoder::choose_algo(const cuphyLDPCDecodeConfigDesc_t& config) const
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    // BW100 latency tuning: the CUDA-oriented throughput selector below
+    // favors a two-codeword kernel when the throughput flag is present.
+    // A single-codeword PUSCH slot is faster with the shared-memory x1
+    // kernel on gfx936.  Retain the dedicated packed kernel for Z <= 16.
+    if(config.Z <= ldpc2::reg_index_fp_desc_dyn_small::MAX_LIFTING_SIZE)
+    {
+        return LDPC_ALGO_REG_INDEX_FP_DESC_DYN_SMALL;
+    }
+    if(CUPHY_R_16F == config.llr_type)
+    {
+        return LDPC_ALGO_SHM_INDEX_FP_DESC_DYN;
+    }
+#endif
     //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     // Current "fastest" path is FP16.
     // Kernels that decode two codewords at a time (in a single CTA)

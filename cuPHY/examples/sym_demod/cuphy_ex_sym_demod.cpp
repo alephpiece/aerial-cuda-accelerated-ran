@@ -21,6 +21,12 @@
 #include <string>
 #include <vector>
 #include <random>
+#include <algorithm>
+#include <cmath>
+#include <chrono>
+#if defined(__HIP_PLATFORM_AMD__)
+#include "soft_demapper_tables.h"
+#endif
 #include "cuphy.hpp"
 #include "cuphy_hdf5.hpp"
 #include "hdf5hpp.hpp"
@@ -34,7 +40,9 @@ void usage()
     printf("cuphy_ex_sym_demod [options]\n");
     printf("  Options:\n");
     printf("    -h                     Display usage information\n");
-    printf("    -k                     Skip 'warmup' run before timing loop\n");
+    printf("    -k                     Disable warmup (default, preserves original benchmark)\n");
+    printf("    -w                     Warm up before timing; report separately from cold API time\n");
+    printf("    -c                     Verify deterministic table and clamp boundary inputs\n");
     printf("    -n noise_var           Complex noise variance (default: 1.0)\n");
     printf("    -s num_symbols         Number of symbols to demodulate\n");
     printf("    -q QAM                 QAM (2, 4, 16, 64, or 256) (default: 256)\n");
@@ -87,7 +95,8 @@ int main(int argc, char* argv[])
         std::string  inputFilename;
         bool         useHalf        = false;
         unsigned int numRuns        = 1;
-        int          doWarmup       = true;
+        int          doWarmup       = false;
+        bool         boundaryInputs = false;
         int          numSymbols     = 1024;
         int          QAM            = 256;
         float        noiseVar       = 1.0f;
@@ -115,6 +124,14 @@ int main(int argc, char* argv[])
                     break;
                 case 'k':
                     doWarmup = false;
+                    ++iArg;
+                    break;
+                case 'w':
+                    doWarmup = true;
+                    ++iArg;
+                    break;
+                case 'c':
+                    boundaryInputs = true;
                     ++iArg;
                     break;
                 case 'n':
@@ -200,12 +217,33 @@ int main(int argc, char* argv[])
             symbols(i) = make_cuFloatComplex(dist(e2), dist(e2));
             //printf("%lu: (%f, %f)\n", i, symbols(i).x, symbols(i).y);
         }
+        if(boundaryInputs)
+        {
+            const int width = QAM == 256 ? 32 : QAM == 64 ? 16 : QAM == 16 ? 8 : 4;
+            const double fractions[] = {0.0, 0.25, 0.5, 0.75, -0.001, 0.001};
+            for(size_t i = 0; i < numSymbols; ++i)
+            {
+                const double p = double(i % (width + 8)) - 4 + fractions[(i / (width + 8)) % 6];
+                symbols(i) = make_cuFloatComplex(float((2 * p - width) * qInfo.A),
+                                                float((width - 2 * p) * qInfo.A));
+            }
+        }
         //--------------------------------------------------------------
         // Copy to device tensor
         tSym.copy(symbols);
         //--------------------------------------------------------------
         // Initialize a cuPHY context
+        const auto contextBegin = std::chrono::steady_clock::now();
         cuphy::context ctx;
+        const auto contextEnd = std::chrono::steady_clock::now();
+        printf("Context initialization CPU usec = %.3f\n",
+               std::chrono::duration<double, std::micro>(contextEnd - contextBegin).count());
+        printf("Timing mode = %s\n", doWarmup ? "warmed API" : "first API after context initialization");
+        if(doWarmup)
+        {
+            ctx.demodulate_symbol(tLLR, tSym, qInfo.num_bits, noiseVar);
+            cudaDeviceSynchronize();
+        }
         //--------------------------------------------------------------
         // Execute the API call in a timed loop
         cuphy::event_timer tmr;
@@ -223,6 +261,71 @@ int main(int argc, char* argv[])
         
         LLR_h.copy(tLLR);
         cudaStreamSynchronize(0); // Synchronize async copy to pinned mem
+
+#if defined(__HIP_PLATFORM_AMD__)
+        // Check actual API output after the timed interval. Use the original
+        // binary16 table values and the documented CUDA texture coordinates;
+        // this detects the gfx936 texture library's previous all-zero result.
+        const auto half_value = [](uint16_t bits) {
+            const int e = (bits >> 10) & 31;
+            const float mag = std::ldexp(float((bits & 1023) + (e ? 1024 : 0)),
+                                         e ? e - 25 : -24);
+            return (bits & 0x8000) ? -mag : mag;
+        };
+        const uint16_t* table = QAM == 256 ? QAM_256_table :
+                                QAM == 64 ? QAM_64_table : QAM_16_table;
+        const int width = QAM == 256 ? 32 : QAM == 64 ? 16 : 8;
+        const float m = float(1.0 / (2 * width * qInfo.A));
+        const float b = 0.5f + 0.5f / width;
+        float maxError = 0.0f;
+        size_t mismatches = 0, nonzero = 0;
+        for(int s = 0; s < numSymbols; ++s)
+        {
+            float v[2] = {symbols(s).x, symbols(s).y};
+            if(useHalf)
+                for(float& x : v) x = __half2float(__float2half_rn(x));
+            for(int bit = 0; bit < qInfo.num_bits; ++bit)
+            {
+                float ref;
+                if(QAM == 2) ref = float((v[0] + v[1]) * (4.0f / noiseVar) / sqrt(2.0));
+                else if(QAM == 4) ref = float(v[bit] * (4.0f / noiseVar) / sqrt(2.0));
+                else
+                {
+                    float u;
+                    if(useHalf)
+                    {
+                        const uint16_t mBits = QAM == 256 ? 0x3285 : QAM == 64 ? 0x327b : 0x3253;
+                        const uint16_t bBits = QAM == 256 ? 0x3820 : QAM == 64 ? 0x3840 : 0x3880;
+                        u = __half2float(__float2half_rn(std::fma(half_value(mBits),
+                                                v[bit & 1], half_value(bBits))));
+                    }
+                    else u = std::fma(m, v[bit & 1], b);
+                    const float pos = std::clamp(u * width - 0.5f, 0.0f, float(width - 1));
+                    const int left = int(pos), right = std::min(left + 1, width - 1);
+                    const float w = std::nearbyint((pos - left) * 256.0f) / 256.0f;
+                    const float lo = half_value(table[4 * left + bit / 2]);
+                    const float hi = half_value(table[4 * right + bit / 2]);
+                    ref = (1 - w) * lo + w * hi;
+                    if(useHalf) ref = __half2float(__float2half_rn(ref));
+                    float scale = 2.0f * (1.0f / noiseVar);
+                    if(useHalf) scale = __half2float(__float2half_rn(scale));
+                    ref *= scale;
+                    if(useHalf) ref = __half2float(__float2half_rn(ref));
+                }
+                const float actual = LLR_h(s * qInfo.num_bits + bit);
+                const float err = std::fabs(actual - ref);
+                maxError = std::max(maxError, err);
+                nonzero += actual != 0.0f;
+                const float tol = useHalf ? 0.002f * std::max(1.0f, std::fabs(ref)) :
+                                            2.0e-6f * std::max(1.0f, std::fabs(ref));
+                mismatches += !std::isfinite(actual) || err > tol;
+            }
+        }
+        printf("LLR reference comparison: %s; mismatches=%zu/%i max_abs_error=%.9g nonzero=%zu\n",
+               mismatches ? "FAIL" : "PASS", mismatches, numSymbols * qInfo.num_bits,
+               maxError, nonzero);
+        if(mismatches) returnValue = 1;
+#endif
 
         //for(int i = 0; i < (numSymbols * qInfo.num_bits); ++i)
         //{

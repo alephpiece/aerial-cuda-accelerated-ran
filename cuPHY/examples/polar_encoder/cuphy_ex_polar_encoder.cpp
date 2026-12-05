@@ -25,7 +25,7 @@
 #include "cuphy.hpp"
 #include "cuphy_hdf5.hpp"
 #include "hdf5hpp.hpp"
-#include "CLI/CLI.hpp"
+#include <cstring>
 
 using Clock     = std::chrono::steady_clock;
 using TimePoint = std::chrono::time_point<Clock>;
@@ -44,8 +44,6 @@ int main(int argc, char* argv[])
     cuphyNvlogFmtHelper nvlog_fmt("polar_encoder.log");
     try
     {
-        CLI::App app{"Polar Encoder Example"};
-        
         // Command line options
         std::string inputFilename;
         std::string outputFilename;
@@ -55,21 +53,35 @@ int main(int argc, char* argv[])
         uint32_t verboseMode{1};
         uint32_t nIter{1000};
 
-        // Add options
-        app.add_option("-i,--input", inputFilename, "Input HDF5 filename")->required();
-        app.add_option("-o,--output", outputFilename, "Output HDF5 filename for pipeline tensors");
-        app.add_option("-r,--iterations", nIter, "Number of iterations to run")
-           ->check(CLI::PositiveNumber);
-        app.add_option("--I", nInfoBits, "Number of info bits")
-           ->check(CLI::Range(1, CUPHY_POLAR_ENC_MAX_INFO_BITS));
-        app.add_option("--T", nTxBits, "Number of transmit bits")
-           ->check(CLI::Range(1, CUPHY_POLAR_ENC_MAX_TX_BITS));
-        app.add_option("--V", verboseMode, "Verbose logging level")
-           ->check(CLI::Range(0, 2));
-        app.add_flag("--P", enNvprof, "Enable nvprof (sets iterations to 1)");
-
-        // Parse options
-        CLI11_PARSE(app, argc, argv);
+        // Keep this example self-contained so it can be built by the HIP TV
+        // backend on systems where the optional CLI11 package is not present.
+        auto next_value = [&](int& i) -> const char* {
+            if(++i >= argc) throw std::runtime_error("missing command-line value");
+            return argv[i];
+        };
+        for(int i = 1; i < argc; ++i)
+        {
+            const char* arg = argv[i];
+            if(0 == strcmp(arg, "-i") || 0 == strcmp(arg, "--input"))
+                inputFilename = next_value(i);
+            else if(0 == strcmp(arg, "-o") || 0 == strcmp(arg, "--output"))
+                outputFilename = next_value(i);
+            else if(0 == strcmp(arg, "-r") || 0 == strcmp(arg, "--iterations"))
+                nIter = static_cast<uint32_t>(std::stoul(next_value(i)));
+            else if(0 == strcmp(arg, "--I"))
+                nInfoBits = static_cast<uint32_t>(std::stoul(next_value(i)));
+            else if(0 == strcmp(arg, "--T"))
+                nTxBits = static_cast<uint32_t>(std::stoul(next_value(i)));
+            else if(0 == strcmp(arg, "--V"))
+                verboseMode = static_cast<uint32_t>(std::stoul(next_value(i)));
+            else if(0 == strcmp(arg, "--P"))
+                enNvprof = true;
+            else
+                throw std::runtime_error(std::string("unknown option: ") + arg);
+        }
+        if(inputFilename.empty()) throw std::runtime_error("-i/--input is required");
+        if(nIter == 0 || verboseMode > 2)
+            throw std::runtime_error("invalid iterations or verbosity");
 
         // Post-parse processing
         if(enNvprof) {
@@ -247,6 +259,10 @@ int main(int argc, char* argv[])
             if(! verboseErrsOnly) printf("Errors detected in transmit bits\n");
         }
 
+        printf("Polar encoder reference comparison: coded_byte_errors=%u tx_byte_errors=%u\n",
+               nCodedByteErrs, nTxByteErrs);
+        if(nCodedByteErrs != 0 || nTxByteErrs != 0) returnValue = 1;
+
         if(verbose)
         {
             // Coded bits
@@ -293,4 +309,3 @@ int main(int argc, char* argv[])
     }
     return returnValue;
 }
-

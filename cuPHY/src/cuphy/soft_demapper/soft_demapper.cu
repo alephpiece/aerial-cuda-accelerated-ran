@@ -57,6 +57,13 @@ const cudaTextureDesc s_MipmappedTexDesc =
 namespace cuphy_i
 {
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <typename TSymbol, typename TLLR>
+__global__ void soft_demapper_kernel(cudaTextureObject_t, float, int,
+                                     tensor_ref_t_contig_2D<TLLR>,
+                                     tensor_ref_t_contig_2D<const TSymbol>);
+#endif
+
 ////////////////////////////////////////////////////////////////////////
 // soft_demapper_context::soft_demapper_context()
 soft_demapper_context::soft_demapper_context() :
@@ -86,6 +93,21 @@ soft_demapper_context::soft_demapper_context() :
                           3,                      // level
                           cudaMemcpyHostToDevice, // kind
                           0);                     // stream
+#if defined(__HIP_PLATFORM_AMD__)
+    // Prepare the device module as part of resource/context initialization.
+    // This executes no demodulation and keeps the first API call ready for
+    // real input. Report this initialization cost separately in benchmarks.
+    cudaFuncAttributes attrs{};
+    for(const void* kernel : {
+            reinterpret_cast<const void*>(soft_demapper_kernel<cuFloatComplex, float>),
+            reinterpret_cast<const void*>(soft_demapper_kernel<cuFloatComplex, __half>),
+            reinterpret_cast<const void*>(soft_demapper_kernel<__half2, float>),
+            reinterpret_cast<const void*>(soft_demapper_kernel<__half2, __half>)})
+    {
+        const cudaError_t status = cudaFuncGetAttributes(&attrs, kernel);
+        if(status != cudaSuccess) throw cuda_exception(status);
+    }
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////

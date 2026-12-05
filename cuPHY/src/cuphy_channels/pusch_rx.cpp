@@ -43,8 +43,14 @@
 //#define CUPHY_MEMTRACE //FIXME uncomment to enable memtrace in standalone cuPHY runs.
 //Note that a call to memtrace_set_config(0) will disable mem. tracing on that thread until reenabled
 
-// Enable multi-stream kernel launches in Pusch pipeline using m_G1streamPool and m_G2streamPool
+// Enable multi-stream kernel launches in Pusch pipeline using m_G1streamPool and m_G2streamPool.
+// On BW100 the per-kernel work in a single-codeword low-latency slot is
+// smaller than the HIP event/wait scheduling cost, so keep the pipeline on
+// its primary stream.  This also lets the device execute the dependency chain
+// without bouncing between the G1/G2 stream pools.
+#if !defined(__HIP_PLATFORM_AMD__) || defined(CUPHY_HIP_PUSCH_ENABLE_MULTI_STREAM)
 #define PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
+#endif
 
 /////////////// PUSCH RX ////////////////////////
 
@@ -2555,7 +2561,7 @@ void PuschRx::createLaunchGraph(CUgraph &graph,
 
 void PuschRx::createEarlyHarqGraph()
 {
-#if CUDART_VERSION < 12000
+#if !defined(__HIP_PLATFORM_AMD__) && CUDART_VERSION < 12000
     throw cuphy::cuda_driver_exception("Device graph launch requires CUDA 12.0 or higher");
 #endif
 
@@ -2781,7 +2787,7 @@ void PuschRx::createEarlyHarqGraph()
 
 void PuschRx::createFrontLoadedDmrsGraph()
 {
-#if CUDART_VERSION < 12000
+#if !defined(__HIP_PLATFORM_AMD__) && CUDART_VERSION < 12000
     throw cuphy::cuda_driver_exception("Device graph launch requires CUDA 12.0 or higher");
 #endif
 
@@ -4217,11 +4223,16 @@ void PuschRx::updateEarlyHarqGraph(bool disableAllNodes /*=false*/)
         }
     }
 
+    // DTK 6.3 on gfx936 crashes inside hipGraphUpload after node updates.
+    // hipGraphLaunch performs the required lazy upload, so explicit upload is
+    // only retained for the CUDA backend.
+#if !defined(__HIP_PLATFORM_AMD__)
     if (!disableAllNodes)
     {
         MemtraceDisableScope md;
         CU_CHECK_EXCEPTION(cuGraphUpload(m_ehqGraphExec, phase1Stream));
     }
+#endif
 }
 
 void PuschRx::updateFrontLoadedDmrsGraph(bool disableAllNodes /*=false*/)
@@ -4238,11 +4249,13 @@ void PuschRx::updateFrontLoadedDmrsGraph(bool disableAllNodes /*=false*/)
     nCfgs = disableAllNodes? 0 : m_chEqCoefCompLaunchCfgs[0].nCfgs;
     cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqCoefCompLaunchCfgs[0].cfgs, m_frontLoadedDmrsChEqCoefCompNodesEnabled, m_frontLoadedDmrsChEqCoefCompNodes, m_frontLoadedDmrsGraphExec);
 
+#if !defined(__HIP_PLATFORM_AMD__)
     if (!disableAllNodes)
     {
         MemtraceDisableScope md;
         CU_CHECK_EXCEPTION(cuGraphUpload(m_frontLoadedDmrsGraphExec, phase1Stream));
     }
+#endif
 }
 
 void PuschRx::updateFullSlotGraph(bool disableAllNodes, cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraphExec graphExec, condGraphInfo& condInfo)
@@ -4527,6 +4540,7 @@ void PuschRx::updateFullSlotGraph(bool disableAllNodes, cuphyPuschFullSlotProcMo
                             ((fullSlotProcMode == PUSCH_LEGACY_FULL_SLOT_PROC)&&(m_chEstSettings.enableWeightedAverageCfo==1)) ? graph_exec[0] : graph_exec[1]);
     }
 
+#if !defined(__HIP_PLATFORM_AMD__)
     if (m_workCancelMode == PUSCH_DEVICE_GRAPHS)
     {
         if (!disableAllNodes)
@@ -4551,6 +4565,7 @@ void PuschRx::updateFullSlotGraph(bool disableAllNodes, cuphyPuschFullSlotProcMo
             CU_CHECK_EXCEPTION(cuGraphUpload(graphExec, phase1Stream));
         }
     }
+#endif
 }
 
 cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
@@ -4607,7 +4622,25 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
 
     setupCmnPhase2(pDynPrm);
 
-    m_cudaGraphModeEnabled = (pDynPrm->procModeBmsk & PUSCH_PROC_MODE_FULL_SLOT_GRAPHS) ? true : false;
+    const bool graphModeRequested = (pDynPrm->procModeBmsk & PUSCH_PROC_MODE_FULL_SLOT_GRAPHS) ? true : false;
+#if defined(__HIP_PLATFORM_AMD__)
+    // DTK 25.10 native graphs add about 0.35 ms of device scheduling to
+    // this fine-grained single-codeword pipeline.  Auto policy therefore
+    // uses the lower-latency stream launcher while keeping native graphs
+    // available for validation and future runtime releases.
+    const char* nativeGraphEnv = std::getenv("CUPHY_HIP_NATIVE_GRAPH");
+    const bool forceNativeGraph = nativeGraphEnv && (0 != std::strtol(nativeGraphEnv, nullptr, 10));
+    m_cudaGraphModeEnabled = graphModeRequested && forceNativeGraph;
+    if(graphModeRequested && !forceNativeGraph && !m_hipGraphFallbackNotified)
+    {
+        std::fprintf(stderr,
+                     "BW100 graph policy: using the lower-latency streams backend; "
+                     "set CUPHY_HIP_NATIVE_GRAPH=1 to force native HIP Graph.\n");
+        m_hipGraphFallbackNotified = true;
+    }
+#else
+    m_cudaGraphModeEnabled = graphModeRequested;
+#endif
 
     cuphyStatus_t status = setupComponents(enableCpuToGpuDescrAsyncCpy, pDynPrm);
     if(CUPHY_STATUS_SUCCESS != status)
@@ -5240,6 +5273,25 @@ void PuschRx::writeDbgBufSynch(cudaStream_t cuStream)
             if(m_chEstSettings.enableSinrMeasurement || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo))
             {
                 cuphy::write_HDF5_dataset(m_outputPrms.outHdf5File, m_tRefLwInvVec[i], m_tRefLwInvVec[i].desc(), std::string("LwInv" + std::to_string(i)).c_str(), cuStream);
+            }
+        }
+
+        // Preserve the de-rate-matcher output used as the LDPC input.  This is
+        // useful for validating the composed pipeline against the reference
+        // rate-match tensors, especially on non-CUDA backends.
+        for(int i = 0; i < nUes; ++i)
+        {
+            if((m_cuphyPuschCellGrpDynPrm.pUePrms[i].pduBitmap & 1) &&
+               (m_pHarqBuffers != nullptr) && (m_pHarqBuffers[i] != nullptr))
+            {
+                const uint32_t nRmLLRs = (pPerTbPrms[i].Ncb + 2 * pPerTbPrms[i].Zc) *
+                                         pPerTbPrms[i].num_CBs;
+                cuphy::tensor_ref rmOut(m_pHarqBuffers[i]);
+                rmOut.desc().set(CUPHY_R_16F, nRmLLRs, cuphy::tensor_flags::align_tight);
+                cuphy::write_HDF5_dataset(m_outputPrms.outHdf5File,
+                                          rmOut,
+                                          std::string("RmOutLLR" + std::to_string(i)).c_str(),
+                                          cuStream);
             }
         }
 
@@ -5877,16 +5929,22 @@ void PuschRx::fullSlotKernelLaunch()
 #endif
 
         // Launch reset buffer kernel first
-        const CUDA_KERNEL_NODE_PARAMS& resetKernelNodeParamsDriver = m_rateMatchLaunchCfg.resetKernelNodeParamsDriver;
-        CU_CHECK_EXCEPTION(launch_kernel(resetKernelNodeParamsDriver, stream));
+        if(m_rateMatchLaunchCfg.enableResetBuffer)
+        {
+            const CUDA_KERNEL_NODE_PARAMS& resetKernelNodeParamsDriver = m_rateMatchLaunchCfg.resetKernelNodeParamsDriver;
+            CU_CHECK_EXCEPTION(launch_kernel(resetKernelNodeParamsDriver, stream));
+        }
 
         // Launch main de_rate_matching_global2 kernel
         const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_rateMatchLaunchCfg.kernelNodeParamsDriver;
         CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, stream));
 
         // Launch clamp buffer kernel after derate matching
-        const CUDA_KERNEL_NODE_PARAMS& clampKernelNodeParamsDriver = m_rateMatchLaunchCfg.clampKernelNodeParamsDriver;
-        CU_CHECK_EXCEPTION(launch_kernel(clampKernelNodeParamsDriver, stream));
+        if(m_rateMatchLaunchCfg.enableClampBuffer)
+        {
+            const CUDA_KERNEL_NODE_PARAMS& clampKernelNodeParamsDriver = m_rateMatchLaunchCfg.clampKernelNodeParamsDriver;
+            CU_CHECK_EXCEPTION(launch_kernel(clampKernelNodeParamsDriver, stream));
+        }
 
 #ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
         {
@@ -5921,8 +5979,11 @@ void PuschRx::fullSlotKernelLaunch()
                 CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, phase1Stream));
         }
         {
-            const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_crcLaunchCfgs[1].kernelNodeParamsDriver;
+            if(m_crcLaunchCfgs[1].enabled)
+            {
+                const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_crcLaunchCfgs[1].kernelNodeParamsDriver;
                 CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, phase1Stream));
+            }
         }
     }
 
@@ -6358,8 +6419,62 @@ void PuschRx::prepareLDPCStreamsTB()
             }
             desc.config.Kb        = LDPC_params.KbArray[ueIdx];
             desc.config.flags     = LDPC_params.flags;
+#if defined(__HIP_PLATFORM_AMD__)
+            // The current CUDA data sets leave early termination disabled,
+            // although the public LDPC flag exists.  On BW100 enable the
+            // parity-safe early stop by default; setting the environment
+            // variable to 0 restores fixed-iteration behavior for profiling.
+            bool enableEarlyStop = true;
+            if(const char* value = std::getenv("CUPHY_HIP_LDPC_EARLY_STOP"))
+            {
+                enableEarlyStop = (0 != std::strtol(value, nullptr, 10));
+            }
+            // The syndrome scan pays off for the packed Z=8/16 kernel,
+            // whose low-code-rate configurations otherwise run 20 fixed
+            // iterations.  For larger lifting sizes the x1 decoder already
+            // meets the slot budget and a scan after every iteration costs
+            // more than it saves on these vectors.
+            if(LDPC_params.earlyTermination || (enableEarlyStop && Z <= 16))
+            {
+                desc.config.flags |= CUPHY_LDPC_DECODE_EARLY_TERM;
+            }
+#else
+            if(LDPC_params.earlyTermination)
+            {
+                desc.config.flags |= CUPHY_LDPC_DECODE_EARLY_TERM;
+            }
+#endif
             desc.config.clamp_value = m_cuphyPuschStatPrms.ldpcClampValue;
             desc.config.algo      = LDPC_params.algoIndex;
+#if defined(__HIP_PLATFORM_AMD__)
+            // Runtime selector used to benchmark the available generic LDPC
+            // kernels on BW100.  NVIDIA's static TV configuration often picks
+            // a two-codeword-per-CTA throughput kernel even for a single-CW
+            // latency workload.  Keep the data-set value by default and allow
+            // an explicit benchmark override without rebuilding the pipeline.
+            if(const char* value = std::getenv("CUPHY_HIP_LDPC_ALGO"))
+            {
+                char* end = nullptr;
+                const long selected = std::strtol(value, &end, 10);
+                if(end != value && *end == '\0' && selected > 0 &&
+                   selected <= std::numeric_limits<int16_t>::max())
+                {
+                    desc.config.algo = static_cast<int16_t>(selected);
+                }
+            }
+            if(std::getenv("CUPHY_HIP_LDPC_TRACE_CONFIG"))
+            {
+                std::fprintf(stderr,
+                             "BW100 LDPC config: BG=%d Z=%d Kb=%d parityRows=%d maxIter=%d flags=0x%x algo=%d\n",
+                             static_cast<int>(desc.config.BG),
+                             static_cast<int>(desc.config.Z),
+                             static_cast<int>(desc.config.Kb),
+                             static_cast<int>(desc.config.num_parity_nodes),
+                             static_cast<int>(desc.config.max_iterations),
+                             static_cast<unsigned>(desc.config.flags),
+                             static_cast<int>(desc.config.algo));
+            }
+#endif
             desc.config.workspace = nullptr;
             // Set the normalization constant based on the code rate
             m_LDPCdecoder.set_normalization(desc.config);

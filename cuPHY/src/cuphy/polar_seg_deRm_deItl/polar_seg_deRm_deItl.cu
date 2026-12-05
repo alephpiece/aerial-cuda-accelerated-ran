@@ -127,7 +127,7 @@
   //   const __half* uciSegLLRs               = pDynDescr->pUciSegLLRsAddrs[UCI_SEG_IDX];
      const __half* uciSegLLRs               = pDynDescr->pPolarUciSegPrms[UCI_SEG_IDX].pUciSegLLRs;
     // __half*       cwLLRs            = pDynDescr->pCwLLRsAddrs[UCI_SEG_IDX];
-    const auto (&childCbIdxs)[2]        = pDynDescr->pPolarUciSegPrms[UCI_SEG_IDX].childCbIdxs;
+    const auto& childCbIdxs        = pDynDescr->pPolarUciSegPrms[UCI_SEG_IDX].childCbIdxs;
     const cuphyPolarCwPrm_t*  pPolarCwPrms = pDynDescr->pPolarCwPrms;
  
      __half* childCwLLRs[2];

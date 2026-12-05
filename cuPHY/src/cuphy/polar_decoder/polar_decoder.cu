@@ -1304,7 +1304,7 @@ __forceinline__ __device__ uint binarySearchInclusive(__half val, const __half* 
     uint pos = 0;
 
     for (; stride > 0; stride >>= 1) {
-        uint newPos = umin(pos + stride, L);
+        uint newPos = min(pos + stride, L);
 
         if ((SORT_DIR && __hle(data[newPos - 1], val)) || (!SORT_DIR && __hge(data[newPos - 1], val))) {
             pos = newPos;
@@ -1326,7 +1326,7 @@ __forceinline__ __device__ uint binarySearchExclusive(__half val, const __half* 
     uint pos = 0;
 
     for (; stride > 0; stride >>= 1) {
-        uint newPos = umin(pos + stride, L);
+        uint newPos = min(pos + stride, L);
 
         if ((SORT_DIR && __hlt(data[newPos - 1], val)) || (!SORT_DIR && __hgt(data[newPos - 1], val))) {
             pos = newPos;

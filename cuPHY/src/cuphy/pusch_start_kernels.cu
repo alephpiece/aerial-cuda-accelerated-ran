@@ -26,11 +26,15 @@ namespace
 {
 __device__ __forceinline__ unsigned long long get_ptimer_ns()
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return wall_clock64();
+#else
     unsigned long long globaltimer;
     // 64-bit global nanosecond timer
     asm volatile("mov.u64 %0, %globaltimer;"
                  : "=l"(globaltimer));
     return globaltimer;
+#endif
 }
 }
 
@@ -116,7 +120,11 @@ deviceGraphLaunchKernel(ch_est::puschRxChEstDynDescr_t* pDynDescr, CUgraphExec d
         
         if(!timedOut)
         {
+#if defined(__HIP_PLATFORM_AMD__)
+            (void)deviceGraphExec;
+#else
             cudaGraphLaunch(deviceGraphExec, cudaStreamGraphFireAndForget);
+#endif
         }
     }
 }

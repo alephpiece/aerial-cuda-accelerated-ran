@@ -417,7 +417,7 @@ cfoTaEstLowMimoKernel_v2(const puschRxCfoTaEstDynDescr_t &dynDescr)
             {
                 TComplexCompute chEst0 = shHEst(bsAntIdx, layerIdx2, toneIdx, chEstTimeIdx + 0);
                 TComplexCompute chEst1 = shHEst(bsAntIdx, layerIdx2, toneIdx, chEstTimeIdx + 1);
-                chEstTimePhaseRot[chEstTimeIdx] = chEst1 * cuConj(chEst0);
+                chEstTimePhaseRot[chEstTimeIdx] = cuCmulf(chEst1, cuConjf(chEst0));
 
 #ifdef ENABLE_DEBUG
                 const uint32_t thrdGrpTileIdx = thrdIdx/THRD_GRP_TILE_SIZE;
@@ -433,7 +433,7 @@ cfoTaEstLowMimoKernel_v2(const puschRxCfoTaEstDynDescr_t &dynDescr)
             {
                 TComplexCompute chEst0 = shHEst(bsAntIdx, layerIdx2, toneIdx + 0, chEstTimeIdx);
                 TComplexCompute chEst1 = shHEst(bsAntIdx, layerIdx2, toneIdx + 1, chEstTimeIdx);
-                chEstFreqPhaseRotSum += (chEst1 * cuConj(chEst0));
+                chEstFreqPhaseRotSum = cuCaddf(chEstFreqPhaseRotSum, cuCmulf(chEst1, cuConjf(chEst0)));
 
 #ifdef ENABLE_DEBUG
                 const uint32_t thrdGrpTileIdx = thrdIdx/THRD_GRP_TILE_SIZE;
@@ -548,7 +548,8 @@ cfoTaEstLowMimoKernel_v2(const puschRxCfoTaEstDynDescr_t &dynDescr)
         // Compute CFO phase ramp
         if(thrdIdx < nLayers*(nCHEST-1))
         {
-            volatile TComplexCompute& timePhaseRotSum = tCfoPhaseRot(chEstTimeIdx1, layerIdx1, ueGrpIdx);
+            volatile TComplexCompute& timePhaseRotRef = tCfoPhaseRot(chEstTimeIdx1, layerIdx1, ueGrpIdx);
+            TComplexCompute timePhaseRotSum = {timePhaseRotRef.x, timePhaseRotRef.y};
             
             // DMRS additional position symbol index corresponding to channel estimate sample
             uint32_t firstDmrsSymbPosIdx  = (chEstTimeIdx1 + 0) * dmrsMaxLen;
@@ -569,7 +570,8 @@ cfoTaEstLowMimoKernel_v2(const puschRxCfoTaEstDynDescr_t &dynDescr)
         // Compute Timing advance phase ramp
         if(thrdIdx < nLayers)
         {
-            volatile TComplexCompute& freqPhaseRotSum = tTaPhaseRot(layerIdx0, ueGrpIdx);
+            volatile TComplexCompute& freqPhaseRotRef = tTaPhaseRot(layerIdx0, ueGrpIdx);
+            TComplexCompute freqPhaseRotSum = {freqPhaseRotRef.x, freqPhaseRotRef.y};
             
             TCompute taPhase = atan2f(cuImag(freqPhaseRotSum), cuReal(freqPhaseRotSum));
             uint8_t ueIdx = pUeGrpLayerToUeIdx[layerIdx0];

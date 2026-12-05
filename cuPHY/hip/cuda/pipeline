@@ -1,0 +1,2 @@
+#pragma once
+// Compatibility API is injected by hip/runtime.hpp before translated sources.

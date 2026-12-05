@@ -720,7 +720,7 @@ public:
                                 const multi_codeword_config& cwConfig)
     {
         const int LLR_STRIDE_BYTES = round_up_to_next(get_num_LLRs(kernelParams) * sizeof(T),
-                                                      sizeof(ldpc_traits<T>::llr_sts_t));
+                                                      sizeof(typename ldpc_traits<T>::llr_sts_t));
         for(int i = 0; i < cwConfig.cta_codeword_count; ++i)
         {
             ldpc_dec_loader_params<T> params(smem + (i * LLR_STRIDE_BYTES),
@@ -750,7 +750,7 @@ public:
                                 const multi_codeword_config& cwConfig)
     {
         const int LLR_STRIDE_BYTES = round_up_to_next(get_num_LLRs(decodeDesc) * sizeof(T),
-                                                      sizeof(ldpc_traits<T>::llr_sts_t));
+                                                      sizeof(typename ldpc_traits<T>::llr_sts_t));
         for(int i = 0; i < cwConfig.cta_codeword_count; ++i)
         {
             ldpc_dec_loader_params<T> params(smem + (i * LLR_STRIDE_BYTES),
@@ -862,7 +862,7 @@ struct llr_loader_variable_batch_convert
                                 const multi_codeword_config& cwConfig)
     {
         const int LLR_STRIDE_BYTES = round_up_to_next(get_num_LLRs(kernelParams) * sizeof(T),
-                                                      sizeof(ldpc_traits<T>::llr_sts_t));
+                                                      sizeof(typename ldpc_traits<T>::llr_sts_t));
         for(int i = 0; i < cwConfig.cta_codeword_count; ++i)
         {
             ldpc_dec_loader_params<T> params(smem + (i * LLR_STRIDE_BYTES),
@@ -892,7 +892,7 @@ struct llr_loader_variable_batch_convert
                                 const multi_codeword_config& cwConfig)
     {
         const int LLR_STRIDE_BYTES = round_up_to_next(get_num_LLRs(decodeDesc) * sizeof(T),
-                                                      sizeof(ldpc_traits<T>::llr_sts_t));
+                                                      sizeof(typename ldpc_traits<T>::llr_sts_t));
         for(int i = 0; i < cwConfig.cta_codeword_count; ++i)
         {
             ldpc_dec_loader_params<T> params(smem + (i * LLR_STRIDE_BYTES),

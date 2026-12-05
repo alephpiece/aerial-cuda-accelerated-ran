@@ -19,6 +19,9 @@
 #define LDPC2_MIN_SUM_UPDATE_HALF_1_CUH_INCLUDED_
 
 #include "ldpc2.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "ldpc2_min_sum_update_half_0.cuh"
+#endif
 
 namespace ldpc2
 {
@@ -52,8 +55,10 @@ void half2_min_sum_update_low_sel_prmt(word_t& min1_min0, int& min0_index, word_
 {
     // Duplicate the low word (expecting instruction swizzle to avoid an explicit instruction)
     word_t v = h0_h0(new_value);
-   
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+
+#if defined(__HIP_PLATFORM_AMD__)
+    half2_min_sum_update_low(min1_min0, min0_index, new_value, idx);
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .pred ltmin0, ltmin1;\n\t\t"
@@ -127,8 +132,10 @@ void half2_min_sum_update_high_sel_prmt(word_t& min1_min0, int& min0_index, word
 {
     // Duplicate the high word (expecting instruction swizzle to avoid an explicit instruction)
     word_t v = h1_h1(new_value);
-    
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+
+#if defined(__HIP_PLATFORM_AMD__)
+    half2_min_sum_update_high(min1_min0, min0_index, new_value, idx);
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .pred ltmin0, ltmin1;\n\t\t"

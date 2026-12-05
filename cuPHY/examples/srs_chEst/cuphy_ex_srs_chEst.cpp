@@ -362,6 +362,27 @@ int main(int argc, char* argv[])
             evtTmrRun.record_end(cuStrm);
             if(CUDA_SUCCESS != srsChEstRunStatus) throw cuphy::cuphy_exception(CUPHY_STATUS_INTERNAL_ERROR);
 
+            // The setup API returns a second launch configuration for converting
+            // the intermediate channel estimate to the L2 output format.  The
+            // pipeline launches this kernel as a dependent graph/stream node;
+            // the standalone example must do the same before evaluating output.
+            const CUDA_KERNEL_NODE_PARAMS& normalizationNodeParamsDriver =
+                srsChEstNormalizationLaunchCfg.kernelNodeParamsDriver;
+            CUresult normalizationRunStatus = cuLaunchKernel(
+                normalizationNodeParamsDriver.func,
+                normalizationNodeParamsDriver.gridDimX,
+                normalizationNodeParamsDriver.gridDimY,
+                normalizationNodeParamsDriver.gridDimZ,
+                normalizationNodeParamsDriver.blockDimX,
+                normalizationNodeParamsDriver.blockDimY,
+                normalizationNodeParamsDriver.blockDimZ,
+                normalizationNodeParamsDriver.sharedMemBytes,
+                static_cast<CUstream>(cuStrm),
+                normalizationNodeParamsDriver.kernelParams,
+                normalizationNodeParamsDriver.extra);
+            if(CUDA_SUCCESS != normalizationRunStatus)
+                throw cuphy::cuphy_exception(CUPHY_STATUS_INTERNAL_ERROR);
+
             //------------------------------------------------------------------
 
             // Process timing data

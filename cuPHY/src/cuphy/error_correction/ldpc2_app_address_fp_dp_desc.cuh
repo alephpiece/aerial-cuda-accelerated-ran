@@ -240,6 +240,15 @@ struct app_loc_address_fp_dp_desc
             //   dp2a.hi: output = (RB.a * RA.high) + (RB.b * RA.low)
             //   dp2a.lo: output = (RB.c * RA.high) + (RB.d * RA.low)
             
+#if defined(__HIP_PLATFORM_AMD__)
+            // gfx936 has no PTX dp2a.  The CUDA sequence intentionally
+            // represents each integer position as the raw bit pattern of a
+            // denormal half, so use the stored 16-bit payload directly.  A
+            // numeric half-to-float conversion would turn it into a tiny
+            // fraction and truncate every address contribution to zero.
+            app_addr[i*2] = COL_IDX_SHIFT_LOW +
+                static_cast<int>(R2.u16x2.x) * static_cast<int>(sizeof(T));
+#else
             LDPC2_ASM("\t"
                       "{\n\t\t"
                       "dp2a.lo.s32.s32 %0, %1, %2, %3;\n\t"
@@ -248,10 +257,15 @@ struct app_loc_address_fp_dp_desc
                       : "r"(R2.i32),
                         "n"(app_address_fp_dp_const<T>::low_value),
                         "r"(COL_IDX_SHIFT_LOW));
+#endif
 
 
             if(((i * 2) + 1) < ROW_DEGREE)
             {
+#if defined(__HIP_PLATFORM_AMD__)
+                app_addr[i*2 + 1] = COL_IDX_SHIFT_HIGH +
+                    static_cast<int>(R2.u16x2.y) * static_cast<int>(sizeof(T));
+#else
                 LDPC2_ASM("\t"
                           "{\n\t\t"
                           "dp2a.hi.s32.s32 %0, %1, %2, %3;\n\t"
@@ -260,6 +274,7 @@ struct app_loc_address_fp_dp_desc
                           : "r"(R2.i32),
                             "n"(app_address_fp_dp_const<T>::high_value),
                             "r"(COL_IDX_SHIFT_HIGH));
+#endif
             }
         }
     }

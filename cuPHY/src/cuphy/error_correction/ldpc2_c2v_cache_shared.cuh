@@ -102,7 +102,7 @@ struct c2v_cache_shared
         //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
         // Initialize a C2V row processor and process the row
         c2v_t c2v;
-        c2v.process_row<CHECK_IDX>(params, app, app_addr, st, smem_offset);
+        c2v.template process_row<CHECK_IDX>(params, app, app_addr, st, smem_offset);
         //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
         // Store C2V data back to shared memory, to be used during the
         // next iteration

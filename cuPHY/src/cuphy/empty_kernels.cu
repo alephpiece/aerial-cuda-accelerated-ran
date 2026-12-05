@@ -110,6 +110,11 @@ __global__ void kDeviceGraphLauncher(uint8_t* early_exit, CUgraphExec device_gra
         (blockIdx.x == 0) && (blockIdx.y == 0) && (blockIdx.z == 0)) {
 
         if (*early_exit == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            // HIP does not provide CUDA's device-side graph tail launch.
+            // Host graph construction selects a supported launch path.
+            (void)device_graph_exec;
+#else
             // currently CUgraphExec and cudaGraphExec can be used interchangeably.
             // Note: one could also use cudaStreamGraphFireAndForget instead of cudaStreamGraphTailLaunch (tail launch).
             // The graph node with this kernel does not have any children, so expect results to be comparable.
@@ -122,6 +127,7 @@ __global__ void kDeviceGraphLauncher(uint8_t* early_exit, CUgraphExec device_gra
      	    }
 #ifdef DBG_COND_HANDLE_OR_DGL
 	    printf("launching device graph from kernel returned %d\n", e);
+#endif
 #endif
         } else {
 #ifdef DBG_COND_HANDLE_OR_DGL

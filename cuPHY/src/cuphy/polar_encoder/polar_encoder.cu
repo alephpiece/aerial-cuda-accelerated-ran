@@ -223,11 +223,16 @@ static __host__ __forceinline__ uint32_t roundUpToPow2Cpu(uint32_t n)
 // lane
 __device__ __forceinline__ uint32_t __lanemask_lt()
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    unsigned lane = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) % 32;
+    return (1u << lane) - 1;
+#else
     uint32_t mask;
     // Move 32b special register, lanemask_lt, into result register (stored in output operand "mask")
     asm("mov.u32 %0, %lanemask_lt;"
         : "=r"(mask));
     return mask;
+#endif
 }
 
 // Compute warp level prefix sum - exclusive scan
@@ -243,11 +248,16 @@ __device__ __forceinline__ uint32_t warpLevelExclusiveScan(bool pred)
 // current lane
 __device__ __forceinline__ uint32_t __lanemask_le()
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    unsigned lane = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) % 32;
+    return 0xffffffffu >> (31 - lane);
+#else
     uint32_t mask;
     // Move 32b special register, lanemask_le, into result register (stored in output operand "mask")
     asm("mov.u32 %0, %lanemask_le;"
         : "=r"(mask));
     return mask;
+#endif
 }
 
 // Compute warp level prefix sum - inclusive scan

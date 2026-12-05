@@ -2025,7 +2025,12 @@ eqMmseCoefCompMassiveMimoKernel_v1(puschRxChEqStatDescr_t* pStatDescr, const __g
 #pragma unroll
                 for(uint32_t elem = 0; elem < N_BS_ANTS; ++elem)
                 {
-                    prod += cuConj(shH(elem, ROW_IDX_M, currIdx)) * invDiagReg;
+                    const auto input = cuConj(shH(elem, ROW_IDX_M, currIdx));
+                    const cuComplex scaled = make_cuComplex(
+                        static_cast<float>(input.x) * static_cast<float>(invDiagReg),
+                        static_cast<float>(input.y) * static_cast<float>(invDiagReg));
+                    const TComplexCompute term = type_convert<TComplexCompute>(scaled);
+                    prod = cuphyComplexAdd(prod, term);
                 }
                 shM(ROW_IDX_M, iCol) = prod;
 
@@ -2557,7 +2562,9 @@ eqLegacyMmseCoefCompLowMimoKernel(const puschRxChEqStatDescr_t* pStatDescr, cons
                     TComplexCompute sum2 = cuGet<TComplexCompute>(0);
                     for(int32_t k = 0; k < i; ++k)
                     {
-                        sum2 += cuCmul(cuConj(shDU(k, i)), shDU(k, j)) * cuReal(shDU(k, k));
+                        const TComplexCompute term = real_mul(
+                            cuCmul(cuConj(shDU(k, i)), shDU(k, j)), cuReal(shDU(k, k)));
+                        sum2 = make_cuComplex(sum2.x + term.x, sum2.y + term.y);
                     }
                     shDU(i, j) = (shG(i, j) - sum2) * shDInv(i);
 
@@ -2792,7 +2799,9 @@ computeLDL(block_2D<TComplexCompute*, N_LAYERS + 1, N_LAYERS>& shG,     // shG: 
                 TComplexCompute sum2 = cuGet<TComplexCompute>(0);
                 for(int32_t k = 0; k < i; ++k)
                 {
-                    sum2 += type_convert<TComplexCompute>(cuCmul(cuConj(shDU(k, i)), shDU(k, j)) * cuReal(shDU(k, k)));
+                    const TComplexCompute term = real_mul(
+                        cuCmul(cuConj(shDU(k, i)), shDU(k, j)), cuReal(shDU(k, k)));
+                    sum2 = make_cuComplex(sum2.x + term.x, sum2.y + term.y);
                 }
                 shDU(i, j) = (shG(i, j) - sum2) * shDInv(i);
             }
@@ -3324,7 +3333,9 @@ template <typename TStorageIn,
           uint32_t N_LAYERS,             // # of layers (# of cols in H matrix)
           uint32_t N_FREQ_BINS_PER_ITER> // # of frequency bins processed in 1 iteration by the thread block
 __global__ void
+#if !defined(__HIP_PLATFORM_AMD__)
 __launch_bounds__(getThreadsPerFreqBin<N_BS_ANTS, N_LAYERS>() * N_FREQ_BINS_PER_ITER, 4)
+#endif
 eqMmseCoefCompLowMimoKernel(const puschRxChEqStatDescr_t *pStatDescr, const __grid_constant__ puschRxChEqCoefCompDynDescr_t dynDescr)
 {
     typedef typename complex_from_scalar<TCompute>::type    TComplexCompute;
@@ -4669,7 +4680,7 @@ eqMmseSoftDemapKernel_v3(puschRxChEqStatDescr_t* pStatDescr, const puschRxChEqSo
     {
         // Load QAM info for each layer
         uint8_t pamBitLen = qam[layerIdx] / 2;
-        TComplexCompute prod = {0};
+        TComplexCompute prod{};
         // #pragma unroll
         for (uint32_t bbPortOffset = 0; bbPortOffset + PRB_TONE_THRD_GRP_SIZE <= N_BS_ANTS; bbPortOffset += PRB_TONE_THRD_GRP_SIZE)
         {

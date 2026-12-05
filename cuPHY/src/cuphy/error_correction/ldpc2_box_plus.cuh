@@ -144,7 +144,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 3, 3>
         word_t        BP_01_01 = op_t::box_plus(VAL_1_0, VAL_0_1);
         seq[0] = BP_02_12;
         seq[1].f16x2.x = BP_01_01.f16x2.x;
-        seq[1].f16x2.y = 0;
+        seq[1].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<3, 3>: inputs = (    %.0f) (%.0f %.0f), outputs = (    %.0f) (%.0f %.0f)\n",
         //       __low2float(app[1].f16x2),
         //       __high2float(app[0].f16x2),
@@ -175,7 +175,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 4, 3>
         word_t BP_012_013     = op_t::box_plus(BP_02_13, VAL_1_0);
         seq[0] = BP_023_123;
         seq[1].f16x2.x = BP_012_013.f16x2.x;
-        seq[1].f16x2.y = 0;
+        seq[1].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<4, 3>: inputs = (%.0f %.0f)  (%.0f %.0f), outputs = (%.0f %.0f) (%.0f %.0f)\n",
         //       __high2float(app[1].f16x2),
         //       __low2float(app[1].f16x2),
@@ -281,7 +281,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 5, 5>
         seq[0] = BP_0234_1234;
         seq[1] = BP_0124_0134;
         seq[2].f16x2.x = BP_0123_0123.f16x2.x;
-        seq[2].f16x2.y = 0;
+        seq[2].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<5, 5>: inputs = (    %.0f) (%.0f %.0f) (%.0f %.0f), outputs = (    %.0f) (%.0f %.0f) (%.0f %.0f)\n",
         //       __low2float(app[2].f16x2),
         //       __high2float(app[1].f16x2),
@@ -323,7 +323,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 6, 5>
         seq[0] = BP_02345_12345;
         seq[1] = BP_01245_01345;
         seq[2].f16x2.x = BP_01234_01235.f16x2.x;
-        seq[2].f16x2.y = 0;
+        seq[2].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<6, 5>: inputs = (%.0f %.0f)  (%.0f %.0f) (%.0f %.0f), outputs = ( %.0f) (%.0f %.0f) (%.0f %0.f)\n",
         //       __high2float(app[2].f16x2),
         //       __low2float(app[2].f16x2),
@@ -465,7 +465,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 7, 7>
         seq[1] = BP_012456_013456;
         seq[2] = BP_012346_012356;
         seq[3].f16x2.x = BP_012345_012345.f16x2.x;
-        seq[3].f16x2.y = 0;
+        seq[3].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<7, 7>: inputs = (%.0f) (%.0f %.0f)  (%.0f %.0f) (%.0f %.0f), outputs = (%.0f) (%.0f %.0f) (%.0f %.0f) (%.0f %0.f)\n",
         //       __low2float(app[3].f16x2),
         //       __high2float(app[2].f16x2),
@@ -518,7 +518,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 8, 7>
         seq[1] = BP_0124567_0134567;
         seq[2] = BP_0123467_0123567;
         seq[3].f16x2.x = BP_0123456_0123457.f16x2.x;
-        seq[3].f16x2.y = 0;
+        seq[3].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<8, 7>: inputs = (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %.0f), outputs = (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %0.f)\n",
         //       __high2float(app[3].f16x2),
         //       __low2float(app[3].f16x2),
@@ -692,7 +692,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 9, 9>
         seq[2] = BP_01234678_01235678;
         seq[3] = BP_01234568_01234578;
         seq[4].f16x2.x = BP_01234567_01234567.f16x2.x;
-        seq[4].f16x2.y = 0;
+        seq[4].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<9, 9>: inputs = (%.0f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %.0f), outputs = (%.0f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %0.f)\n",
         //       __low2float(app[4].f16x2),
         //       __high2float(app[3].f16x2),
@@ -757,7 +757,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 10, 9>
         seq[2] = BP_012346789_012356789;
         seq[3] = BP_012345689_012345789;
         seq[4].f16x2.x = BP_012345678_012345679.f16x2.x;
-        seq[4].f16x2.y = 0;
+        seq[4].u32 &= 0x0000ffffu;
 
         //printf("box_plus_seq_gen<10, 10>: inputs = (%.0f %0.f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %.0f), outputs = (%.0f %0.f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %0.f)\n",
         //       __high2float(app[4].f16x2),
@@ -980,7 +980,7 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half, TBoxPlusOp, 19, 19>
         seq[7]         = BP_0_1_2_3_4_5_6_7_8_9_10_11_12_13_14_16_17_18_x_0_1_2_3_4_5_6_7_8_9_10_11_12_13_15_16_17_18;
         seq[8]         = BP_0_1_2_3_4_5_6_7_8_9_10_11_12_13_14_15_16_18_x_0_1_2_3_4_5_6_7_8_9_10_11_12_13_14_15_17_18;
         seq[9].f16x2.x = BP_0_1_2_3_4_5_6_7_8_9_10_11_12_13_14_15_16_17_x_0_1_2_3_4_5_6_7_8_9_10_11_12_13_14_15_16_17.f16x2.x;
-        seq[9].f16x2.y = 0;
+        seq[9].u32 &= 0x0000ffffu;
         //printf("box_plus_seq_gen<19, 19>: inputs = (%0.f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %.0f) (%.0f %0.f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %.0f), "
         //       "outputs = (%.0f %0.f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %0.f) (%.0f %0.f) (%.0f %0.f) (%.0f %.0f) (%.0f %.0f) (%.0f %0.f)\n",
         //       __low2float(app[9].f16x2),
@@ -2451,5 +2451,4 @@ template <class TBoxPlusOp> struct box_plus_seq_gen<__half2, TBoxPlusOp, 19, 19>
 } // namespace ldpc2
 
 #endif // !defined(LDPC2_BOX_PLUS_CUH_INCLUDED_)
-
 

@@ -42,7 +42,7 @@ struct warp_reduce
         for(int offset = 16; offset > 0; offset /= 2)
         {
             TOp<T>::apply(value,
-                          __shfl_down_sync(0xFFFFFFFF, value, offset));
+                          __shfl_down_sync(0xFFFFFFFF, value, offset, 32));
         }
     }
 };

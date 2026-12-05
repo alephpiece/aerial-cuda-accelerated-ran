@@ -277,9 +277,24 @@ template <unsigned int PRMT_BYTES>
 __device__ inline
 uint32_t uint32_permute(uint32_t a, uint32_t b)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    // PTX prmt: bit 3 of each selector requests sign replication.
+    const uint64_t input = uint64_t(a) | (uint64_t(b) << 32);
+    uint32_t result = 0;
+    #pragma unroll
+    for(unsigned i = 0; i < 4; ++i)
+    {
+        const unsigned selector = (PRMT_BYTES >> (4 * i)) & 15;
+        unsigned byte = (input >> (8 * (selector & 7))) & 255;
+        if(selector & 8) byte = (byte & 128) ? 255 : 0;
+        result |= byte << (8 * i);
+    }
+    return result;
+#else
     uint32_t wOut;
     asm volatile("prmt.b32 %0, %1, %2, %3;\n" : "=r"(wOut) : "r"(a), "r"(b), "n"(PRMT_BYTES));
     return wOut;
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -287,18 +302,29 @@ uint32_t uint32_permute(uint32_t a, uint32_t b)
 inline
 __device__ void tex_1D_ptx(cuphy_i::tex_result_v4<float>& res, cudaTextureObject_t texObj, float u)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    const float4 v = tex1D<float4>(texObj, u);
+    res.x = v.x; res.y = v.y; res.z = v.z; res.w = v.w;
+#else
     asm volatile("tex.1d.v4.f32.f32 {%0, %1, %2, %3}, [%4, {%5}];"
                  : "=f"(res.x), "=f"(res.y), "=f"(res.z), "=f"(res.w)
                  : "l"(texObj), "f"(u));
+#endif
 }
 ////////////////////////////////////////////////////////////////////////
 // tex_1D_ptx() (__half result)
 inline
 __device__ void tex_1D_ptx(cuphy_i::tex_result_v4<__half>& res, cudaTextureObject_t texObj, float u)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    const float4 v = tex1D<float4>(texObj, u);
+    res.a.f16x2 = __floats2half2_rn(v.x, v.y);
+    res.b.f16x2 = __floats2half2_rn(v.z, v.w);
+#else
     asm volatile("tex.1d.v2.f16x2.f32 {%0, %1}, [%2, {%3}];"
                  : "=r"(res.a.u32), "=r"(res.b.u32)
                  : "l"(texObj), "f"(u));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -306,9 +332,14 @@ __device__ void tex_1D_ptx(cuphy_i::tex_result_v4<__half>& res, cudaTextureObjec
 inline
 __device__ void tex_1D_lod_ptx(cuphy_i::tex_result_v4<float>& res, cudaTextureObject_t texObj, float u, float lvl)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    const float4 v = tex1DLod<float4>(texObj, u, lvl);
+    res.x = v.x; res.y = v.y; res.z = v.z; res.w = v.w;
+#else
     asm volatile("tex.level.1d.v4.f32.f32 {%0, %1, %2, %3}, [%4, {%5}], %6;"
                  : "=f"(res.x), "=f"(res.y), "=f"(res.z), "=f"(res.w)
                  : "l"(texObj), "f"(u), "f"(lvl));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -316,9 +347,15 @@ __device__ void tex_1D_lod_ptx(cuphy_i::tex_result_v4<float>& res, cudaTextureOb
 inline
 __device__ void tex_1D_lod_ptx(cuphy_i::tex_result_v4<__half>& res, cudaTextureObject_t texObj, float u, float lvl)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    const float4 v = tex1DLod<float4>(texObj, u, lvl);
+    res.a.f16x2 = __floats2half2_rn(v.x, v.y);
+    res.b.f16x2 = __floats2half2_rn(v.z, v.w);
+#else
     asm volatile("tex.level.1d.v2.f16x2.f32 {%0, %1}, [%2, {%3}], %4;"
                  : "=r"(res.a.u32), "=r"(res.b.u32)
                  : "l"(texObj), "f"(u), "f"(lvl));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -352,9 +389,9 @@ __device__ void tex_1D_lod_ptx(cuphy_i::tex_result_v4<__half>& res, cudaTextureO
 
 // clang-format off
 template <unsigned int TIndex> struct dim3_accessor;
-template <> struct dim3_accessor<0> { static CUDA_INLINE unsigned int get(const dim3& d) { return d.x; } };
-template <> struct dim3_accessor<1> { static CUDA_INLINE unsigned int get(const dim3& d) { return d.y; } };
-template <> struct dim3_accessor<2> { static CUDA_INLINE unsigned int get(const dim3& d) { return d.z; } };
+template <> struct dim3_accessor<0> { template<class D> static CUDA_INLINE unsigned int get(const D& d) { return d.x; } };
+template <> struct dim3_accessor<1> { template<class D> static CUDA_INLINE unsigned int get(const D& d) { return d.y; } };
+template <> struct dim3_accessor<2> { template<class D> static CUDA_INLINE unsigned int get(const D& d) { return d.z; } };
 // clang-format on
 
 template <unsigned int TIndex>

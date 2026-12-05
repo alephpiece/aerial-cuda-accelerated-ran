@@ -32,7 +32,13 @@ public:
     device(int device_index = 0);
     int        multiProcessorCount()    const { return properties_.multiProcessorCount; }
     size_t     sharedMemPerBlock()      const { return properties_.sharedMemPerBlock; }
-    size_t     sharedMemPerBlockOptin() const { return properties_.sharedMemPerBlockOptin; }
+    size_t     sharedMemPerBlockOptin() const {
+#if defined(__HIP_PLATFORM_AMD__)
+        return properties_.sharedMemPerBlock;
+#else
+        return properties_.sharedMemPerBlockOptin;
+#endif
+    }
     static int get_count();
     static int get_current();
 

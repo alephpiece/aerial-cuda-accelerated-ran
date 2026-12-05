@@ -24,11 +24,23 @@
 namespace soft_demapper
 {
 
+#if defined(__HIP_PLATFORM_AMD__)
+// DTK __half2_raw initializes floating point values, while this table stores
+// IEEE binary16 bit patterns. Keep the bits intact until the device load.
+struct half2_table_bits {
+    unsigned short x, y;
+    __device__ operator __half2() const {
+        return __halves2half2(__ushort_as_half(x), __ushort_as_half(y));
+    }
+};
+#else
+using half2_table_bits = __half2_raw;
+#endif
 
 struct mod_symbol_half_to_tex_coord_t
 {
-    __half2_raw m;
-    __half2_raw b;
+    half2_table_bits m;
+    half2_table_bits b;
 };
 
 __constant__ mod_symbol_half_to_tex_coord_t sym_transform_h[9] =
@@ -48,4 +60,3 @@ __constant__ mod_symbol_half_to_tex_coord_t sym_transform_h[9] =
 
 
 #endif // !defined(SOFT_DEMAPPER_TABLES_CUH_INCLUDED_)
-

@@ -276,24 +276,28 @@ static inline __device__ void LowPaprSeqGen(__half2* rbase, int m_zc, int u, int
             switch(m_zc)
             {
             case 6: {
-                rbase[threadIdx.x] = {hcos(__float2half(M_PI) * __half(d_phi_6[u][threadIdx.x]) / __float2half(4.0)), hsin(__float2half(M_PI) * __half(d_phi_6[u][threadIdx.x]) / __float2half(4.0))};
+                float theta = M_PI * float(d_phi_6[u][threadIdx.x]) / 4.0f;
+                rbase[threadIdx.x] = __halves2half2(__float2half(cosf(theta)), __float2half(sinf(theta)));
                 break;
             }
             case 12: {
-                rbase[threadIdx.x] = {hcos(__float2half(M_PI) * __half(d_phi_12[u][threadIdx.x]) / __float2half(4.0)), hsin(__float2half(M_PI) * __half(d_phi_12[u][threadIdx.x]) / __float2half(4.0))};
+                float theta = M_PI * float(d_phi_12[u][threadIdx.x]) / 4.0f;
+                rbase[threadIdx.x] = __halves2half2(__float2half(cosf(theta)), __float2half(sinf(theta)));
                 break;
             }
             case 18: {
-                rbase[threadIdx.x] = {hcos(__float2half(M_PI) * __half(d_phi_18[u][threadIdx.x]) / __float2half(4.0)), hsin(__float2half(M_PI) * __half(d_phi_18[u][threadIdx.x]) / __float2half(4.0))};
+                float theta = M_PI * float(d_phi_18[u][threadIdx.x]) / 4.0f;
+                rbase[threadIdx.x] = __halves2half2(__float2half(cosf(theta)), __float2half(sinf(theta)));
                 break;
             }
             case 24: {
-                rbase[threadIdx.x] = {hcos(__float2half(M_PI) * __half(d_phi_24[u][threadIdx.x]) / __float2half(4.0)), hsin(__float2half(M_PI) * __half(d_phi_24[u][threadIdx.x]) / __float2half(4.0))};
+                float theta = M_PI * float(d_phi_24[u][threadIdx.x]) / 4.0f;
+                rbase[threadIdx.x] = __halves2half2(__float2half(cosf(theta)), __float2half(sinf(theta)));
                 break;
             }
             case 30: {
-                __half theta = __float2half(M_PI * (u + 1) * (threadIdx.x + 1) * (threadIdx.x + 2) / 31.0);
-                rbase[threadIdx.x] = {hcos(theta), -hsin(theta)};
+                float theta = M_PI * (u + 1) * (threadIdx.x + 1) * (threadIdx.x + 2) / 31.0f;
+                rbase[threadIdx.x] = __halves2half2(__float2half(cosf(theta)), __float2half(-sinf(theta)));
                 break;
             }
             }
@@ -316,7 +320,9 @@ static inline __device__ void LowPaprSeqGen(__half2* rbase, int m_zc, int u, int
         if(threadIdx.x < m_zc)
         {
             int m              = threadIdx.x % d_primeNums[idx];
-            rbase[threadIdx.x] = {__float2half(cos(M_PI * q * m * (m + 1) / d_primeNums[idx])), __float2half(-sin(M_PI * q * m * (m + 1) / d_primeNums[idx]))};
+            rbase[threadIdx.x] = __halves2half2(
+                __float2half(cosf(M_PI * q * m * (m + 1) / d_primeNums[idx])),
+                __float2half(-sinf(M_PI * q * m * (m + 1) / d_primeNums[idx])));
         }
     }
 }
@@ -671,7 +677,7 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
                 // Now if we have a partial block, do that one here.
                 if((block * scsBlockSize < tot_scs) && tid < scsBlockSize)
                 {
-                    accum = {0.0, 0.0};
+                    accum = __float2half2_rn(0.0f);
 
                     int start = block * scsBlockSize - (scsBlockSize - (tot_scs - block * scsBlockSize));
                     for(int sc = 0; sc < scsBlockSize; sc++)
@@ -744,7 +750,7 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
     rx_energy           = 0.0;
     r_tilde             = 0.0;
     rssi_linear_temp    = 0.0;
-    sum_sc_corr         = {0.0,0.0};
+    sum_sc_corr         = __float2half2_rn(0.0f);
     if(tid == 0)
     {
         for(int i = 0; i < NUM_WARPS; i++)
@@ -1385,4 +1391,3 @@ void pucchF3Rx::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignByt
    dynDescrSizeBytes  = sizeof(pucchF3RxDynDescr_t);
    dynDescrAlignBytes = alignof(pucchF3RxDynDescr_t);
 }
-

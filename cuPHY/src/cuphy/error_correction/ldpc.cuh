@@ -20,7 +20,9 @@
 
 #include "cuphy_kernel_util.cuh"
 #include "type_convert.hpp"
+#if !defined(__HIP_PLATFORM_AMD__)
 #include "cuphy.hpp"
+#endif
 
 namespace
 {

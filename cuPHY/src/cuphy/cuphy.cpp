@@ -58,7 +58,9 @@
 #include "uciOnPusch_csi2Ctrl.hpp"
 #include "polar_decoder.hpp"
 #include "srs_chEst.hpp"
+#if !defined(__HIP_PLATFORM_AMD__)
 #include "trt_engine.hpp"
+#endif
 #include "empty_kernels.hpp"
 
 #include <vector>
@@ -323,6 +325,7 @@ cuphyStatus_t CUPHYWINAPI cuphyPuschRxChEstGetDescrInfo(size_t* pStatDescrSizeBy
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreateTrtEngine()
+#if !defined(__HIP_PLATFORM_AMD__)
 cuphyStatus_t CUPHYWINAPI cuphyCreateTrtEngine(cuphyTrtEngineHndl_t*     pTrtEngineHndl,
                                                const char*               modelFile,
                                                const uint32_t            maxBatchSize,
@@ -407,6 +410,7 @@ cuphyStatus_t CUPHYWINAPI cuphyRunTrtEngine(cuphyTrtEngineHndl_t       trtEngine
     cuphyStatus_t status = pTrtEngine->run(strm);
     return status;
 }
+#endif
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyPuschRxNoiseIntfEstGetDescrSizes()

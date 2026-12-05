@@ -336,7 +336,7 @@ __device__ void cholFactor(cg::thread_block const&                              
             for(int32_t k = 0; k <= j - 1; ++k)
             {
                 TComplexCompute triLMat_jk = tTriLMat(j, k);
-                sumAbsSqr += cuReal(triLMat_jk*cuConj(triLMat_jk));
+                sumAbsSqr += cuReal(cuCmulf(triLMat_jk, cuConjf(triLMat_jk)));
             }
             TCompute matIn_jj = cuReal(tHermSymMat(j, j));
             TCompute triLMat_jj = sqrtf(matIn_jj - sumAbsSqr);
@@ -362,9 +362,9 @@ __device__ void cholFactor(cg::thread_block const&                              
             {
                 TComplexCompute triLMat_ik = tTriLMat(i, k);
                 TComplexCompute triLMat_jk = tTriLMat(j, k);
-                sum += triLMat_ik * cuConj(triLMat_jk);
+                sum = cuCaddf(sum, cuCmulf(triLMat_ik, cuConjf(triLMat_jk)));
             }
-            tTriLMat(i, j) = (matIn_ij - sum) * tTriLMat(j, j);
+            tTriLMat(i, j) = cuCmulf(cuCsubf(matIn_ij, sum), tTriLMat(j, j));
 
             // Save the element in upper triangular portion for use later in parallel inverse computation
             tTriLMat(j, i) = tTriLMat(i, j);
@@ -421,9 +421,9 @@ __device__ void triLInv(cg::thread_block const&                                 
 
                 // Note: Assumes that the diagonal locations tTriLMat(j, j) contain the inverse of the diagonal
                 TComplexCompute triLInvMat_kj = tTriLInvMat(k, j);
-                sum += triLMat_ik * triLInvMat_kj;
+                sum = cuCaddf(sum, cuCmulf(triLMat_ik, triLInvMat_kj));
             }
-            TComplexCompute triLInvMat_ij = sum * (cuGet<TCompute>(-1) * cuReal(tTriLInvMat(i, i)));
+            TComplexCompute triLInvMat_ij = cuCmulf(sum, cuGet<TComplexCompute>(cuGet<TCompute>(-1) * cuReal(tTriLInvMat(i, i))));
             tTriLInvMat(i, j) = triLInvMat_ij;
 #ifdef ENABLE_DEBUG
             printf("cuPHY::Pusch::noiseIntfEstKernel::triLInv: TriLInv[%02d][%02d] = %015.12f + %015.12f sum = %015.12f + %015.12f triLMat_jj_inv = %015.12f\n", i, j, cuReal(tTriLInvMat(i, j)), cuImag(tTriLInvMat(i, j)), cuReal(sum), cuImag(sum), cuReal(tTriLInvMat(i, i)));
@@ -873,7 +873,8 @@ __device__ void cholFactorInv(uint32_t                                          
                     const uint32_t enableGrid = gridEnabled & (1 << layerIdx);
                     if(enableGrid)
                     {
-                        rxPilotEstNoNoiseIntf += (type_convert<TComplexCompute>(Hest[layerIdx*Hest_strides[1]]) * shTxDmrs(scIdx, layerIdx));
+                        rxPilotEstNoNoiseIntf = cuCaddf(rxPilotEstNoNoiseIntf,
+                            cuCmulf(type_convert<TComplexCompute>(Hest[layerIdx*Hest_strides[1]]), shTxDmrs(scIdx, layerIdx)));
                     }
 
 #ifdef ENABLE_DEBUG
@@ -942,14 +943,14 @@ __device__ void cholFactorInv(uint32_t                                          
                     {
                         for (uint32_t scIdx = 0; scIdx < N_SC_PER_THRD_BLK; scIdx++)
                         {
-                            rww += shNoiseIntfEst(rxAntIdx1, scIdx) * cuConj(shNoiseIntfEst(rxAntIdx2, scIdx));
+                            rww = cuCaddf(rww, cuCmulf(shNoiseIntfEst(rxAntIdx1, scIdx), cuConjf(shNoiseIntfEst(rxAntIdx2, scIdx))));
                         }
                     }
                     else
                     {
                         for (uint32_t scIdx = 0; scIdx < N_SC_PER_THRD_BLK; scIdx += 2)
                         {
-                            rww += shNoiseIntfEst(rxAntIdx1, scIdx) * cuConj(shNoiseIntfEst(rxAntIdx2, scIdx));
+                            rww = cuCaddf(rww, cuCmulf(shNoiseIntfEst(rxAntIdx1, scIdx), cuConjf(shNoiseIntfEst(rxAntIdx2, scIdx))));
                         }
                     }
                     shRww(rxAntIdx1, rxAntIdx2).x += scale * rww.x;
@@ -1650,7 +1651,8 @@ __device__ void cholFactorInv(uint32_t                                          
                     const uint32_t enableGrid = gridEnabled & (1 << layerIdx);
                     if(enableGrid)
                     {
-                        rxPilotEstNoNoiseIntf += (type_convert<TComplexCompute>(Hest[layerIdx*Hest_strides[1]]) * shTxDmrs(scIdx, layerIdx));
+                        rxPilotEstNoNoiseIntf = cuCaddf(rxPilotEstNoNoiseIntf,
+                            cuCmulf(type_convert<TComplexCompute>(Hest[layerIdx*Hest_strides[1]]), shTxDmrs(scIdx, layerIdx)));
                     }
     
 #ifdef ENABLE_DEBUG
@@ -1719,14 +1721,14 @@ __device__ void cholFactorInv(uint32_t                                          
                     {
                         for (uint32_t scIdx = 0; scIdx < N_SC_PER_THRD_BLK; scIdx++)
                         {
-                            rww += shNoiseIntfEst(rxAntIdx1, scIdx) * cuConj(shNoiseIntfEst(rxAntIdx2, scIdx));
+                            rww = cuCaddf(rww, cuCmulf(shNoiseIntfEst(rxAntIdx1, scIdx), cuConjf(shNoiseIntfEst(rxAntIdx2, scIdx))));
                         }
                     }
                     else
                     {
                         for (uint32_t scIdx = 0; scIdx < N_SC_PER_THRD_BLK; scIdx += 2)
                         {
-                            rww += shNoiseIntfEst(rxAntIdx1, scIdx) * cuConj(shNoiseIntfEst(rxAntIdx2, scIdx));
+                            rww = cuCaddf(rww, cuCmulf(shNoiseIntfEst(rxAntIdx1, scIdx), cuConjf(shNoiseIntfEst(rxAntIdx2, scIdx))));
                         }
                     }
                     shRww(rxAntIdx1, rxAntIdx2).x += scale * rww.x;
@@ -2305,4 +2307,3 @@ __device__ void cholFactorInv(uint32_t                                          
  }
 
  } // namespace pusch_noise_intf_est
- 

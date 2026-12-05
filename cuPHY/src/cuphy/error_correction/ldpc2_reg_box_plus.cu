@@ -552,7 +552,7 @@ cuphyStatus_t reg_box_plus::get_launch_config(const ldpc::decoder&           dec
 
     //------------------------------------------------------------------
     // Set up launch geometry and the kernel function (driver)
-    #if CUDART_VERSION >= 11000
+    #if CUDART_VERSION >= 11000 || defined(__HIP_PLATFORM_AMD__)
     launchConfig.kernel_node_params_driver.blockDimX = Z;
     launchConfig.kernel_node_params_driver.blockDimY = 1;
     launchConfig.kernel_node_params_driver.blockDimZ = 1;

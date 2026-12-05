@@ -32,6 +32,14 @@
 namespace ldpc2
 {
 
+#if defined(__HIP_PLATFORM_AMD__)
+extern __shared__ __align__(16) unsigned char ldpc2_dynamic_smem[];
+template<class T> __device__ inline T* ldpc2_smem_ptr(int offset)
+{
+    return reinterpret_cast<T*>(ldpc2_dynamic_smem + offset);
+}
+#endif
+
 union half_word_t
 {
     uint16_t u16;
@@ -176,9 +184,13 @@ __device__ inline
 word_t set_high_zero(word_t win)
 {
     word_t out;
+#if defined(__HIP_PLATFORM_AMD__)
+    out.u32 = win.u32 & 0xffffu;
+#else
     LDPC2_ASM("prmt.b32 %0, %1, 0, 0x5410;\n"
               : "=r"(out.u32)
               : "r"(win.u32));
+#endif
     return out;
 }
 
@@ -194,7 +206,11 @@ void write_shared_int2(int2 i2, int offset)
     };
     u val;
     val.i2 = i2;
+#if defined(__HIP_PLATFORM_AMD__)
+    *ldpc2_smem_ptr<int2>(offset) = val.i2;
+#else
     LDPC2_ASM_VOLATILE("st.shared.b64 [%0], %1;\n" :: "r"(offset), "l"(val.u64));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -202,7 +218,11 @@ void write_shared_int2(int2 i2, int offset)
 __device__ inline
 void write_shared_int4(int4 i4, int offset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    *ldpc2_smem_ptr<int4>(offset) = i4;
+#else
     LDPC2_ASM_VOLATILE("st.shared.v4.s32 [%0], { %1, %2, %3, %4 };\n" :: "r"(offset), "r"(i4.x), "r"(i4.y), "r"(i4.z), "r"(i4.w));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -210,7 +230,11 @@ void write_shared_int4(int4 i4, int offset)
 __device__ inline
 void write_shared_word(word_t w, int offset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    *ldpc2_smem_ptr<word_t>(offset) = w;
+#else
     LDPC2_ASM_VOLATILE("st.shared.b32 [%0], %1;\n" :: "r"(offset), "r"(w.u32));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -220,7 +244,11 @@ void write_shared_word_low(word_t w, int offset)
 {
     half_word_t wh;
     wh.u16 = w.u32;
+#if defined(__HIP_PLATFORM_AMD__)
+    *ldpc2_smem_ptr<half_word_t>(offset) = wh;
+#else
     LDPC2_ASM_VOLATILE("st.shared.b16 [%0], %1;\n" :: "r"(offset), "h"(wh.u16));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -230,7 +258,11 @@ void write_shared_word_high(word_t w, int offset)
 {
     half_word_t wh;
     wh.u16 = w.u32 >> 16;
+#if defined(__HIP_PLATFORM_AMD__)
+    *ldpc2_smem_ptr<half_word_t>(offset) = wh;
+#else
     LDPC2_ASM_VOLATILE("st.shared.b16 [%0], %1;\n" :: "r"(offset), "h"(wh.u16));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -255,7 +287,11 @@ __device__ inline
 word_t h0_h0(int i)
 {
     word_t w_out, w_in;
+#if defined(__HIP_PLATFORM_AMD__)
+    w_in.u32 = static_cast<unsigned short>(i);
+#else
     w_in.f16x2.x = static_cast<unsigned short>(i);
+#endif
     w_out.f16x2 = __low2half2(w_in.f16x2);
     return w_out;
 }
@@ -270,7 +306,11 @@ __device__ inline
 word_t h0_h0(unsigned int u)
 {
     word_t w_out, w_in;
+#if defined(__HIP_PLATFORM_AMD__)
+    w_in.u32 = static_cast<unsigned short>(u);
+#else
     w_in.f16x2.x = static_cast<unsigned short>(u);
+#endif
     w_out.f16x2 = __low2half2(w_in.f16x2);
     return w_out;
 }
@@ -303,9 +343,14 @@ __device__ inline
 word_t hset2_bf_lt(word_t inA, word_t inB)
 {
     word_t ret;
+#if defined(__HIP_PLATFORM_AMD__)
+    ret.f16x2 = __halves2half2(__float2half(__half2float(inA.f16x2.x) < __half2float(inB.f16x2.x)),
+                               __float2half(__half2float(inA.f16x2.y) < __half2float(inB.f16x2.y)));
+#else
     LDPC2_ASM("set.lt.f16x2.f16x2 %0, %1, %2;"
               : "=r"(ret.u32)                // outputs
               : "r"(inA.u32), "r"(inB.u32)); // inputs
+#endif
     return ret;
 }
 
@@ -317,9 +362,14 @@ __device__ inline
 word_t hset2_bf_le(word_t inA, word_t inB)
 {
     word_t ret;
+#if defined(__HIP_PLATFORM_AMD__)
+    ret.f16x2 = __halves2half2(__float2half(__half2float(inA.f16x2.x) <= __half2float(inB.f16x2.x)),
+                               __float2half(__half2float(inA.f16x2.y) <= __half2float(inB.f16x2.y)));
+#else
     LDPC2_ASM("set.le.f16x2.f16x2 %0, %1, %2;"
               : "=r"(ret.u32)                // outputs
               : "r"(inA.u32), "r"(inB.u32)); // inputs
+#endif
     return ret;
 }
 
@@ -331,9 +381,14 @@ __device__ inline
 word_t hset2_bf_gt(word_t inA, word_t inB)
 {
     word_t ret;
+#if defined(__HIP_PLATFORM_AMD__)
+    ret.f16x2 = __halves2half2(__float2half(__half2float(inA.f16x2.x) > __half2float(inB.f16x2.x)),
+                               __float2half(__half2float(inA.f16x2.y) > __half2float(inB.f16x2.y)));
+#else
     LDPC2_ASM("set.gt.f16x2.f16x2 %0, %1, %2;"
               : "=r"(ret.u32)                // outputs
               : "r"(inA.u32), "r"(inB.u32)); // inputs
+#endif
     return ret;
 }
 
@@ -345,9 +400,14 @@ __device__ inline
 word_t hset2_bf_ge(word_t inA, word_t inB)
 {
     word_t ret;
+#if defined(__HIP_PLATFORM_AMD__)
+    ret.f16x2 = __halves2half2(__float2half(__half2float(inA.f16x2.x) >= __half2float(inB.f16x2.x)),
+                               __float2half(__half2float(inA.f16x2.y) >= __half2float(inB.f16x2.y)));
+#else
     LDPC2_ASM("set.ge.f16x2.f16x2 %0, %1, %2;"
               : "=r"(ret.u32)                // outputs
               : "r"(inA.u32), "r"(inB.u32)); // inputs
+#endif
     return ret;
 }
 
@@ -359,9 +419,13 @@ __device__ inline
 word_t hfma2(word_t inA, word_t inB, word_t inC)
 {
     word_t ret;
+#if defined(__HIP_PLATFORM_AMD__)
+    ret.f16x2 = __hfma2(inA.f16x2, inB.f16x2, inC.f16x2);
+#else
     LDPC2_ASM("fma.rn.f16x2 %0, %1, %2, %3;"
               : "=r"(ret.u32)                              // outputs
               : "r"(inA.u32), "r"(inB.u32), "r"(inC.u32)); // inputs
+#endif
     return ret;
 }
 
@@ -372,9 +436,13 @@ __device__ inline
 word_t hneg2(word_t inA)
 {
     word_t ret;
+#if defined(__HIP_PLATFORM_AMD__)
+    ret.f16x2 = __hneg2(inA.f16x2);
+#else
     LDPC2_ASM("neg.f16x2 %0, %1;"
               : "=r"(ret.u32)     // outputs
               : "r"(inA.u32));    // inputs
+#endif
     return ret;
 }
 
@@ -384,9 +452,13 @@ __device__ inline
 word_t hadd2(word_t inA, word_t inB)
 {
     word_t ret;
+#if defined(__HIP_PLATFORM_AMD__)
+    ret.f16x2 = __hadd2(inA.f16x2, inB.f16x2);
+#else
     LDPC2_ASM("add.f16x2 %0, %1, %2;"
               : "=r"(ret.u32)                // outputs
               : "r"(inA.u32), "r"(inB.u32)); // inputs
+#endif
     return ret;
 }
 
@@ -419,7 +491,10 @@ bool half2_has_nan(const __half2 h)
 static inline __device__ word_t hset2_bm_lt(word_t a, word_t b)
 {
     word_t wOut;
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+#if defined(__HIP_PLATFORM_AMD__)
+    wOut.u32 = (__half2float(a.f16x2.x) < __half2float(b.f16x2.x) ? 0xffffu : 0u) |
+               (__half2float(a.f16x2.y) < __half2float(b.f16x2.y) ? 0xffff0000u : 0u);
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("{\n"
               "set.ltu.u32.f16x2 %0, %1, %2;\n" // compare [a_hi|a_lo] to [b_hi|b_lo]
               "}\n"
@@ -448,7 +523,10 @@ static inline __device__ word_t hset2_bm_lt(word_t a, word_t b)
 static inline __device__ word_t hset2_bm_gt(word_t a, word_t b)
 {
     word_t wOut;
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+#if defined(__HIP_PLATFORM_AMD__)
+    wOut.u32 = (__half2float(a.f16x2.x) > __half2float(b.f16x2.x) ? 0xffffu : 0u) |
+               (__half2float(a.f16x2.y) > __half2float(b.f16x2.y) ? 0xffff0000u : 0u);
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("{\n"
               "set.gtu.u32.f16x2 %0, %1, %2;\n" // compare [a_hi|a_lo] to [b_hi|b_lo]
               "}\n"
@@ -477,7 +555,10 @@ static inline __device__ word_t hset2_bm_gt(word_t a, word_t b)
 static inline __device__ word_t hequ_bm(word_t a, word_t b)
 {
     word_t wOut;
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+#if defined(__HIP_PLATFORM_AMD__)
+    wOut.u32 = (__half2float(a.f16x2.x) == __half2float(b.f16x2.x) ? 0xffffu : 0u) |
+               (__half2float(a.f16x2.y) == __half2float(b.f16x2.y) ? 0xffff0000u : 0u);
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("{\n"
               "set.equ.u32.f16x2 %0, %1, %2;\n" // compare [a_hi|a_lo] to [b_hi|b_lo]
               "}\n"
@@ -561,6 +642,12 @@ inline
 __device__ uint32_t dp_signs_packed(word_t a0, word_t a1)
 {
     uint32_t result = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint16_t h[4] = {static_cast<uint16_t>(a0.u32), static_cast<uint16_t>(a0.u32 >> 16),
+                           static_cast<uint16_t>(a1.u32), static_cast<uint16_t>(a1.u32 >> 16)};
+    #pragma unroll
+    for(int i = 0; i < COUNT; ++i) result |= ((h[i] >> 15) & 1u) << i;
+#else
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .s32 sx;\n\t\t"
@@ -571,6 +658,7 @@ __device__ uint32_t dp_signs_packed(word_t a0, word_t a1)
               "r"(a0.i32),
               "r"(a1.i32),
               "n"(dp_signs_packed_operand<COUNT>::value));
+#endif
     return result;
 }
 
@@ -594,6 +682,12 @@ inline
 __device__ uint32_t dp_signs_spread(word_t a0, word_t a1)
 {
     uint32_t result = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint16_t h[4] = {static_cast<uint16_t>(a0.u32), static_cast<uint16_t>(a0.u32 >> 16),
+                           static_cast<uint16_t>(a1.u32), static_cast<uint16_t>(a1.u32 >> 16)};
+    #pragma unroll
+    for(int i = 0; i < COUNT; ++i) result |= ((h[i] >> 15) & 1u) << (2 * i + 1);
+#else
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .s32 sx;\n\t\t"
@@ -604,6 +698,7 @@ __device__ uint32_t dp_signs_spread(word_t a0, word_t a1)
               "r"(a0.i32),
               "r"(a1.i32),
               "n"(dp_signs_spread_operand<COUNT>::value));
+#endif
     return result;
 }
 
@@ -676,7 +771,9 @@ word_t abs_clamp_half_max(word_t wIn)
 __device__ inline
 __half2 clamp_signed(__half2 a, __half2 clampValue)
 {
-    #if __CUDA_ARCH__ >= 860
+    #if defined(__HIP_PLATFORM_AMD__)
+        return __hmax2(__hmin2(a, clampValue), __hneg2(clampValue));
+    #elif __CUDA_ARCH__ >= 860
         word_t a_w, clamp_w, out;
         a_w.f16x2 = a;
         clamp_w.f16x2 = clampValue;
@@ -714,7 +811,9 @@ word_t fp16x2_abs(word_t w)
     // The compiler will (hopefully) fuse abs calls on f16x2 values into
     // the instruction modifier for those instructions that support
     // it.
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2))  || (__CUDACC_VER_MAJOR__ >= 11)
+#if defined(__HIP_PLATFORM_AMD__)
+    out.u32 = w.u32 & 0x7fff7fffu;
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2))  || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("abs.f16x2 %0, %1;\n\t\t"
               : "=r"(out.u32)
               : "r"(w.u32));
@@ -744,7 +843,11 @@ __device__ inline
 word_t extract_low_high(word_t a, word_t b)
 {
     word_t wOut;
+#if defined(__HIP_PLATFORM_AMD__)
+    wOut.u32 = (a.u32 & 0xffffu) | (b.u32 & 0xffff0000u);
+#else
     LDPC2_ASM("prmt.b32 %0, %1, %2, 0x7610;\n" : "=r"(wOut.u32) : "r"(a.u32), "r"(b.u32));
+#endif
     return wOut;
 }
 
@@ -756,7 +859,11 @@ __device__ inline
 word_t extract_high_low(word_t a, word_t b)
 {
     word_t wOut;
+#if defined(__HIP_PLATFORM_AMD__)
+    wOut.u32 = (a.u32 >> 16) | ((b.u32 & 0xffffu) << 16);
+#else
     LDPC2_ASM("prmt.b32 %0, %1, %2, 0x3254;\n" : "=r"(wOut.u32) : "r"(a.u32), "r"(b.u32));
+#endif
     return wOut;
 }
 
@@ -811,9 +918,9 @@ void __device__ pack_word_pair(word_t       (&w_dst)[ROW_DEGREE],
 ////////////////////////////////////////////////////////////////////////
 // unpack_word_pair()
 template <int ROW_DEGREE>
-void __device__ unpack_word_pair(word_t         (&w_low) [div_round_up_t<ROW_DEGREE, 2>::value],
-                                 word_t         (&w_high)[div_round_up_t<ROW_DEGREE, 2>::value],
-                                 const word_t   (&w_src)[ROW_DEGREE],
+inline __device__ void unpack_word_pair(word_t* w_low,
+                                 word_t* w_high,
+                                 const word_t* w_src,
                                  unsigned short pad_value)
 {
     #pragma unroll
@@ -828,10 +935,10 @@ void __device__ unpack_word_pair(word_t         (&w_low) [div_round_up_t<ROW_DEG
     // of the last word.
     if(((ROW_DEGREE / 2) * 2) < ROW_DEGREE)
     {
-        __half2_raw pad;
-        pad.x = pad.y = pad_value;
-        w_low[ROW_DEGREE / 2].f16x2 = __lows2half2(w_src[ROW_DEGREE - 1].f16x2, pad);
-        w_high[ROW_DEGREE / 2].f16x2 = __highs2half2(w_src[ROW_DEGREE - 1].f16x2, pad);
+        word_t pad;
+        pad.u32 = uint32_t(pad_value) | (uint32_t(pad_value) << 16);
+        w_low[ROW_DEGREE / 2].f16x2 = __lows2half2(w_src[ROW_DEGREE - 1].f16x2, pad.f16x2);
+        w_high[ROW_DEGREE / 2].f16x2 = __highs2half2(w_src[ROW_DEGREE - 1].f16x2, pad.f16x2);
     }
 }
 
@@ -880,7 +987,12 @@ void half2_sort(word_t& v1_v0, int& min0_index)
     // Duplicate the high word - expecting generated code to use swizzle
     word_t v1_v1 = h1_h1(v1_v0);
 
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+#if defined(__HIP_PLATFORM_AMD__)
+    const float v0 = __half2float(v1_v0.f16x2.x);
+    const float v1 = __half2float(v1_v0.f16x2.y);
+    if(fabsf(v0) < fabsf(v1)) min0_index = 0;
+    else { min0_index = 1; v1_v0.u32 = (v1_v0.u32 << 16) | (v1_v0.u32 >> 16); }
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .pred h0_lt_h1, q;\n\t\t"
@@ -956,7 +1068,19 @@ void half2_min_sum_update_low_prmt(word_t& min1_min0, int& min0_index, word_t ne
 {
     // Duplicate the low word (expecting instruction swizzle to avoid an explicit instruction)
     word_t v = h0_h0(new_value);
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+#if defined(__HIP_PLATFORM_AMD__)
+    const float nv = fabsf(__half2float(v.f16x2.x));
+    const float min0 = fabsf(__half2float(min1_min0.f16x2.x));
+    const float min1 = fabsf(__half2float(min1_min0.f16x2.y));
+    if(nv < min1) {
+        if(nv < min0) {
+            min1_min0.u32 = (min1_min0.u32 << 16) | (v.u32 & 0xffffu);
+            min0_index = idx;
+        } else {
+            min1_min0.u32 = (min1_min0.u32 & 0xffffu) | (v.u32 << 16);
+        }
+    }
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .pred ltmin0, ltmin1;\n\t\t"
@@ -1013,7 +1137,19 @@ void half2_min_sum_update_high_prmt(word_t& min1_min0, int& min0_index, word_t n
 {
     // Duplicate the high word (expecting instruction swizzle)
     word_t v = h1_h1(new_value);
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+#if defined(__HIP_PLATFORM_AMD__)
+    const float nv = fabsf(__half2float(v.f16x2.x));
+    const float min0 = fabsf(__half2float(min1_min0.f16x2.x));
+    const float min1 = fabsf(__half2float(min1_min0.f16x2.y));
+    if(nv < min1) {
+        if(nv < min0) {
+            min1_min0.u32 = (min1_min0.u32 << 16) | (v.u32 & 0xffffu);
+            min0_index = idx;
+        } else {
+            min1_min0.u32 = (min1_min0.u32 & 0xffffu) | (v.u32 << 16);
+        }
+    }
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .pred ltmin0, ltmin1;\n\t\t"
@@ -1064,6 +1200,9 @@ void half2_min_sum_update_high_prmt(word_t& min1_min0, int& min0_index, word_t n
 template <typename T> inline __device__ T smem_address_as(int oset);
 template <>           inline __device__ int2 smem_address_as(int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *ldpc2_smem_ptr<int2>(oset);
+#else
     union u
     {
         int2     i2;
@@ -1072,32 +1211,49 @@ template <>           inline __device__ int2 smem_address_as(int oset)
     u val;
     LDPC2_ASM_VOLATILE("ld.shared.b64 %0, [%1];\n" : "=l"(val.u64) : "r"(oset));
     return val.i2;
+#endif
 }
 template <>           inline __device__ float smem_address_as(int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *ldpc2_smem_ptr<float>(oset);
+#else
     float f;
     LDPC2_ASM_VOLATILE("ld.shared.f32 %0, [%1];\n" : "=f"(f) : "r"(oset));
     return f;
+#endif
 }
 template <>           inline __device__ word_t smem_address_as(int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *ldpc2_smem_ptr<word_t>(oset);
+#else
     word_t w;
     LDPC2_ASM_VOLATILE("ld.shared.u32 %0, [%1];\n" : "=r"(w.u32) : "r"(oset));
     return w;
+#endif
 }
 template <>           inline __device__ half_word_t smem_address_as(int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *ldpc2_smem_ptr<half_word_t>(oset);
+#else
     half_word_t w;
     LDPC2_ASM_VOLATILE("ld.shared.b16 %0, [%1];\n" : "=h"(w.u16) : "r"(oset));
     return w;
+#endif
 }
 template <>           inline __device__ int4 smem_address_as(int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *ldpc2_smem_ptr<int4>(oset);
+#else
     int4     i4;
     LDPC2_ASM_VOLATILE("ld.shared.b64 {%0, %1, %2, %3}, [%4];\n"      :
                        "=r"(i4.x), "=r"(i4.y), "=r"(i4.z), "=r"(i4.w) :
                        "r"(oset));
     return i4;
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1107,21 +1263,33 @@ template <>           inline __device__ int4 smem_address_as(int oset)
 template <typename T> inline __device__ T gmem_address_as(const char* base, int oset);
 template <>           inline __device__ float gmem_address_as(const char* base, int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *reinterpret_cast<const float*>(base + oset);
+#else
     float f;
     LDPC2_ASM_VOLATILE("ld.global.f32 %0, [%1];\n" : "=f"(f) : "l"(base + oset));
     return f;
+#endif
 }
 template <>           inline __device__ word_t gmem_address_as(const char* base, int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *reinterpret_cast<const word_t*>(base + oset);
+#else
     word_t w;
     LDPC2_ASM_VOLATILE("ld.global.u32 %0, [%1];\n" : "=r"(w.u32) : "l"(base + oset));
     return w;
+#endif
 }
 template <>           inline __device__ half_word_t gmem_address_as(const char* base, int oset)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return *reinterpret_cast<const half_word_t*>(base + oset);
+#else
     half_word_t w;
     LDPC2_ASM_VOLATILE("ld.global.u16 %0, [%1];\n" : "=h"(w.u16) : "l"(base + oset));
     return w;
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1130,6 +1298,9 @@ template <>           inline __device__ half_word_t gmem_address_as(const char* 
 template <typename T> inline __device__ void smem_increment(int oset, T value);
 template <>           inline __device__ void smem_increment(int oset, float inc)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    *ldpc2_smem_ptr<float>(oset) += inc;
+#else
     LDPC2_ASM_VOLATILE("\t"
                        "{\n\t\t"
                        ".reg .f32 smem_value;\n\t\t"
@@ -1139,6 +1310,7 @@ template <>           inline __device__ void smem_increment(int oset, float inc)
                        "}\n"
                        :
                        : "r"(oset), "f"(inc));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1147,6 +1319,9 @@ template <>           inline __device__ void smem_increment(int oset, float inc)
 template <typename T> inline __device__ void smem_decrement(int oset, T value);
 template <>           inline __device__ void smem_decrement(int oset, float value)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    *ldpc2_smem_ptr<float>(oset) -= value;
+#else
     LDPC2_ASM_VOLATILE("\t"
                        "{\n\t\t"
                        ".reg .f32 smem_value;\n\t\t"
@@ -1156,6 +1331,7 @@ template <>           inline __device__ void smem_decrement(int oset, float valu
                        "}\n"
                        :
                        : "r"(oset), "f"(value));
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1164,11 +1340,15 @@ template <>           inline __device__ void smem_decrement(int oset, float valu
 __device__ inline
 uint32_t muladd_lo_u32(uint32_t a, uint32_t b, uint32_t c)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return a * b + c;
+#else
     uint32_t d;
     LDPC2_ASM("mad.lo.u32 %0, %1, %2, %3;\n" :
               "=r"(d)                        :
               "r"(a), "r"(b) ,"r"(c));
     return d;
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1177,11 +1357,15 @@ uint32_t muladd_lo_u32(uint32_t a, uint32_t b, uint32_t c)
 __device__ inline
 int32_t muladd_lo_s32(int32_t a, int32_t b, int32_t c)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b) + static_cast<uint32_t>(c));
+#else
     uint32_t d;
     LDPC2_ASM("mad.lo.s32 %0, %1, %2, %3;\n" :
               "=r"(d)                        :
               "r"(a), "r"(b) ,"r"(c));
     return d;
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1230,10 +1414,17 @@ inline __device__
 uint4 interleave_llr(uint2 llr0, uint2 llr1)
 {
     uint4 d;
+#if defined(__HIP_PLATFORM_AMD__)
+    d.x = (llr0.x & 0xffffu) | (llr1.x << 16);
+    d.y = (llr0.x >> 16) | (llr1.x & 0xffff0000u);
+    d.z = (llr0.y & 0xffffu) | (llr1.y << 16);
+    d.w = (llr0.y >> 16) | (llr1.y & 0xffff0000u);
+#else
     LDPC2_ASM("prmt.b32 %0, %1, %2, 0x5410;\n" : "=r"(d.x) : "r"(llr0.x), "r"(llr1.x));
     LDPC2_ASM("prmt.b32 %0, %1, %2, 0x7632;\n" : "=r"(d.y) : "r"(llr0.x), "r"(llr1.x));
     LDPC2_ASM("prmt.b32 %0, %1, %2, 0x5410;\n" : "=r"(d.z) : "r"(llr0.y), "r"(llr1.y));
     LDPC2_ASM("prmt.b32 %0, %1, %2, 0x7632;\n" : "=r"(d.w) : "r"(llr0.y), "r"(llr1.y));
+#endif
     return d;
 }
 
@@ -1273,11 +1464,19 @@ struct app_loader<__half, ROW_DEGREE>
             // Load half word into lo or hi part of the APP word
             if(0 == (i%2))
             {
+#if defined(__HIP_PLATFORM_AMD__)
+                app[i >> 1].u32 = (app[i >> 1].u32 & 0xffff0000u) | happ.u16;
+#else
                 app[i >> 1].f16x2.x = happ.u16;
+#endif
             }
             else
             {
+#if defined(__HIP_PLATFORM_AMD__)
+                app[i >> 1].u32 = (app[i >> 1].u32 & 0xffffu) | (uint32_t(happ.u16) << 16);
+#else
                 app[i >> 1].f16x2.y = happ.u16;
+#endif
             }
         }
     }
@@ -1344,11 +1543,19 @@ struct app_loader_checked<__half, ROW_DEGREE>
                 // Load half word into lo or hi part of the APP word
                 if(0 == (i%2))
                 {
+#if defined(__HIP_PLATFORM_AMD__)
+                    app[i >> 1].u32 = (app[i >> 1].u32 & 0xffff0000u) | happ.u16;
+#else
                     app[i >> 1].f16x2.x = happ.u16;
+#endif
                 }
                 else
                 {
+#if defined(__HIP_PLATFORM_AMD__)
+                    app[i >> 1].u32 = (app[i >> 1].u32 & 0xffffu) | (uint32_t(happ.u16) << 16);
+#else
                     app[i >> 1].f16x2.y = happ.u16;
+#endif
                 }
             }
         } // if(smem_offset >= 0)

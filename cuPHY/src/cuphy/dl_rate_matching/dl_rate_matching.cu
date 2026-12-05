@@ -2540,7 +2540,12 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
             // In some cases, shmem_size may exceed 48KB, which requires an explicit opt-in. See earlier comment too. See cuFuncSetAttribute call below
             //CUDA_CHECK(cudaFuncSetAttribute(fused_dl_rm_and_modulation<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        CU_CHECK(hipFuncSetAttribute(reinterpret_cast<const void*>(device_function),
+                                     hipFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
+#else
         CU_CHECK(cuFuncSetAttribute(device_function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shmem_size));
+#endif
         dlRateMatchingLaunchConfig->m_kernelNodeParams[0].func = device_function;
 
         // Fused rate-matching + modulation kernel.
@@ -2560,7 +2565,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
         // This is also the case for standalone components.
         {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&rm_device_function, reinterpret_cast<void*>(dl_rate_matching)));}
         {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&restructuring_device_function, reinterpret_cast<void*>(restructure_rate_matching_output)));}
-        CUDA_CHECK(cudaFuncSetAttribute(dl_rate_matching, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
+        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(dl_rate_matching), cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
 
         dlRateMatchingLaunchConfig->m_kernelNodeParams[0].func = rm_device_function;
         dlRateMatchingLaunchConfig->m_kernelNodeParams[1].func = restructuring_device_function;

@@ -20,8 +20,15 @@
 
 #include <cuda_fp16.h>
 
+#if defined(__HIP_PLATFORM_AMD__)
+using half_table_raw = uint16_t;
+#define CUPHY_QAM_TABLE_CONST constexpr
+#else
+using half_table_raw = __half_raw;
+#define CUPHY_QAM_TABLE_CONST const
+#endif
 
-const __half_raw QAM_4_table[] = 
+CUPHY_QAM_TABLE_CONST half_table_raw QAM_4_table[] =
 {
     /* [ 0:  -4A] */ 0xC400 /* =-4.0000 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */,
     /* [ 1:  -2A] */ 0xC000 /* =-2.0000 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */,
@@ -29,7 +36,7 @@ const __half_raw QAM_4_table[] =
     /* [ 3:   2A] */ 0x4000 /* = 2.0000 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */
 };
 
-const __half_raw QAM_16_table[] = 
+CUPHY_QAM_TABLE_CONST half_table_raw QAM_16_table[] =
 {
     /* [ 0:  -8A] */ 0xC19A /* =-2.8008 */, 0xBCCD /* =-1.2002 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */,
     /* [ 1:  -6A] */ 0xC000 /* =-2.0000 */, 0xBA66 /* =-0.7998 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */,
@@ -41,7 +48,7 @@ const __half_raw QAM_16_table[] =
     /* [ 7:   6A] */ 0x4000 /* = 2.0000 */, 0xBA66 /* =-0.7998 */, 0x0000 /* = 0.0000 */, 0x0000 /* = 0.0000 */
 };
 
-const __half_raw QAM_64_table[] = 
+CUPHY_QAM_TABLE_CONST half_table_raw QAM_64_table[] =
 {
     /* [ 0: -16A] */ 0xC0F4 /* =-2.4766 */, 0xBC31 /* =-1.0479 */, 0xB79E /* =-0.4761 */, 0x0000 /* = 0.0000 */,
     /* [ 1: -14A] */ 0xC031 /* =-2.0957 */, 0xBADB /* =-0.8569 */, 0xB618 /* =-0.3809 */, 0x0000 /* = 0.0000 */,
@@ -61,7 +68,7 @@ const __half_raw QAM_64_table[] =
     /* [15:  14A] */ 0x4031 /* = 2.0957 */, 0xBADB /* =-0.8569 */, 0xB618 /* =-0.3809 */, 0x0000 /* = 0.0000 */
 };
 
-const __half_raw QAM_256_table[] = 
+CUPHY_QAM_TABLE_CONST half_table_raw QAM_256_table[] =
 {
     /* [ 0: -32A] */ 0xC0B5 /* =-2.3535 */, 0xBBE8 /* =-0.9883 */, 0xB727 /* =-0.4470 */, 0xB2C7 /* =-0.2118 */,
     /* [ 1: -30A] */ 0xC054 /* =-2.1641 */, 0xBB27 /* =-0.8940 */, 0xB666 /* =-0.3999 */, 0xB206 /* =-0.1882 */,
@@ -98,5 +105,5 @@ const __half_raw QAM_256_table[] =
 };
 
 
+#undef CUPHY_QAM_TABLE_CONST
 #endif // !defined(SOFT_DEMAPPER_TABLES_H_INCLUDED_)
-

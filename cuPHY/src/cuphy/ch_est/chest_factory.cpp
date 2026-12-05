@@ -20,7 +20,9 @@
 #include "chest_factory.hpp"
 
 #include "ch_est.hpp"
+#if !defined(CUPHY_HIP_NO_TRT)
 #include "trtengine_chest.hpp"
+#endif
 
 namespace ch_est::factory {
     std::unique_ptr<IKernelBuilder> createPuschRxChEstKernelBuilder() {
@@ -85,6 +87,9 @@ namespace ch_est::factory {
                                                         statDescrsGpu,
                                                         strm);
         }
+#if defined(CUPHY_HIP_NO_TRT)
+        return {nullptr, CUPHY_STATUS_NOT_SUPPORTED};
+#else
         return createPuschRxChEstImpl<TrtEnginePuschRxChEst>(kernelBuilder,
                                                              chEstSettings,
                                                              earlyHarqModeEnabled,
@@ -92,5 +97,6 @@ namespace ch_est::factory {
                                                              statDescrsCpu,
                                                              statDescrsGpu,
                                                              strm);
+#endif
     }
 }

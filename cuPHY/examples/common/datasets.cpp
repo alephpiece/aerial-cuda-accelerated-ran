@@ -2523,6 +2523,10 @@ uint32_t EvalDataset::computeNumCbErrors(DynApiDataset const& dynApiDataset)
         if(numCbs>0)
         {   if((nCbErrMismatches>0)||(nCbCrcMismatches>0))
             {
+                fprintf(stderr,
+                        "PUSCH BLER mismatch: cell=%d tb=%d errors=%d mismatchedCB=%d mismatchedCRC=%d totalCB=%d\n",
+                        iterator, tbIdx, nCbErrors, nCbErrMismatches,
+                        nCbCrcMismatches, numCbs);
                 NVLOGF_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Cell # {} : TbIdx: {} Metric - Block Error Rate      : {:4.4f} (Error CBs {}, Mismatched CBs {}, MismatchedCRC CBs {}, Total CBs {})",
                     iterator,
                     tbIdx,
@@ -4529,6 +4533,9 @@ int EvalPucchDataset::evalPucchRxPipeline(cuphyPucchDynPrms_t& pucchDynPrm)
     summary += fmt::format("\n PUCCH format 3: found {} mismatches out of {} Ucis", nF3Mismatches, nF3Ucis);
     summary += "\n\n";
     NVLOGC_FMT(NVLOG_PUCCH, "{}",summary);
+#if defined(__HIP_PLATFORM_AMD__)
+    std::printf("%s", summary.c_str());
+#endif
 
     if(nF0Mismatches || nF1Mismatches || nF2Mismatches || nF3Mismatches)
     {
@@ -5385,7 +5392,8 @@ void srsEvalDataset::evalSrsRx(cuphySrsDynPrms_t& srsDynPrm, std::vector<cuphy::
         if(!((avgSignalEnergy == 0 && avgErrorEnergy == 0) || (isnan(avgSignalEnergy) && isnan(avgErrorEnergy))) &&
            (!isfinite(chEstToL2Snr) || chEstToL2Snr < chEstToL2SnrTol))
         {
-            printf("\n chEstToL2 mismatch detected for UE %d: chEstToL2Snr = %f", ueIdx, chEstToL2Snr);
+            printf("\n chEstToL2 mismatch detected for UE %d: chEstToL2Snr = %f (signal=%e, error=%e)",
+                   ueIdx, chEstToL2Snr, avgSignalEnergy, avgErrorEnergy);
             mismatchFlag = true;
         }
 
@@ -5416,7 +5424,8 @@ void srsEvalDataset::evalSrsRx(cuphySrsDynPrms_t& srsDynPrm, std::vector<cuphy::
         if(!((avgSignalEnergy == 0 && avgErrorEnergy == 0) || (isnan(avgSignalEnergy) && isnan(avgErrorEnergy))) &&
            (!isfinite(chEstSnr) || chEstSnr < chEstSnrTol))
         {
-            printf("\n chEst mismatch detected for UE %d: chEstSnr = %f", ueIdx, chEstSnr);
+            printf("\n chEst mismatch detected for UE %d: chEstSnr = %f (signal=%e, error=%e)",
+                   ueIdx, chEstSnr, avgSignalEnergy, avgErrorEnergy);
             mismatchFlag = true;
         }
     }

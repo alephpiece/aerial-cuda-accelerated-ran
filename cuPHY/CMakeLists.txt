@@ -16,6 +16,12 @@
 # Minimum CMake version required.
 cmake_minimum_required(VERSION 3.25 FATAL_ERROR)
 
+option(CUPHY_USE_HIP "Build the BW100 HIP component backend" OFF)
+if(CUPHY_USE_HIP)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/hip/backend.cmake)
+    return()
+endif()
+
 if (NOT DEFINED CMAKE_TOOLCHAIN_FILE)
     message(FATAL_ERROR [=[
 No toolchain specified.

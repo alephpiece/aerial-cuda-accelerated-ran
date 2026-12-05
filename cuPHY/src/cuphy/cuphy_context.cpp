@@ -34,6 +34,19 @@ context::context()
     }
     //------------------------------------------------------------------
     // Retrieve individual device attributes as needed; no need to call cudaGetDeviceProperties
+#if defined(__HIP_PLATFORM_AMD__)
+    hipDeviceProp_t properties{};
+    e = hipGetDeviceProperties(&properties, deviceIndex_);
+    if(hipSuccess != e)
+    {
+        throw cuda_exception(e);
+    }
+    // cuPHY uses this value only to select compiled kernel families. gfx936
+    // uses the ported generic/SM90-compatible paths.
+    cc_ = make_cc_uint64(9, 0);
+    sharedMemPerBlockOptin_ = static_cast<int>(properties.sharedMemPerBlock);
+    multiProcessorCount_ = properties.multiProcessorCount;
+#else
     int cc_major = 0;
     e = cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, deviceIndex_);
     if(cudaSuccess != e)
@@ -59,6 +72,8 @@ context::context()
     {
         throw cuda_exception(e);
     }
+
+#endif
 
     //------------------------------------------------------------------
     softDemapperContext_.reset(new soft_demapper_context);

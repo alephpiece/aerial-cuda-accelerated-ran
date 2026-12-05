@@ -815,7 +815,9 @@ bfc_mmse_coef_comp_kernel_v0(tensor_ref_v0<const typename complex_from_scalar<TS
         {
             uint32_t        iElem = (j * N_THRDS_PER_GRP) + THRD_IDX;
             TComplexCompute prod  = cuCmul(shH(iGRow, iElem), cuConj(shH(iGCol, iElem)));
-            G += thrdGrpAllReduceSum<N_THRDS_PER_GRP>(thrdGrp, prod);
+            const TComplexCompute partial = thrdGrpAllReduceSum<N_THRDS_PER_GRP>(thrdGrp, prod);
+            G.x += partial.x;
+            G.y += partial.y;
         }
 
         if(0 == THRD_IDX)
@@ -1584,7 +1586,9 @@ bfwMmseCoefCompKernel_v1(bfwCoefCompStatDescr_t* pStatDescr, bfwCoefCompDynDescr
             {
              	uint32_t        iElem = (j * N_THRDS_PER_GRP) + THRD_IDX;
                 TComplexCompute prod  = cuCmul(shH(iGRow, iElem), cuConj(shH(iGCol, iElem)));
-                G += thrdGrpAllReduceSum<N_THRDS_PER_GRP>(thrdGrp, prod);
+                const TComplexCompute partial = thrdGrpAllReduceSum<N_THRDS_PER_GRP>(thrdGrp, prod);
+                G.x += partial.x;
+                G.y += partial.y;
             }
 
             if(0 == THRD_IDX)
@@ -2052,7 +2056,13 @@ void bfwCoefComp::bfwMmseCoefComp(bool                         getKernelFuncOnly
         /*cudaFuncSetAttribute(bfwMmseCoefCompKernel_v1<TStorageIn, TStorageOut, TCompute, N_BS_ANTS, N_LAYERS, N_THRD_GRPS_PER_THRD_BLK, N_THRDS_PER_GRP>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                              nShmemBytes);*/
+#if defined(__HIP_PLATFORM_AMD__)
+        CU_CHECK(hipFuncSetAttribute(reinterpret_cast<const void*>(kernelNodeParamsDriver.func),
+                                     hipFuncAttributeMaxDynamicSharedMemorySize,
+                                     nShmemBytes));
+#else
         CU_CHECK(cuFuncSetAttribute(kernelNodeParamsDriver.func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, nShmemBytes));
+#endif
     
         kernelNodeParamsDriver.blockDimX = blockDim.x;
         kernelNodeParamsDriver.blockDimY = blockDim.y;

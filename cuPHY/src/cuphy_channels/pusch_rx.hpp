@@ -649,6 +649,9 @@ private:
     // graph parameters
     //======================================================================================================
     bool            m_cudaGraphModeEnabled;
+#if defined(__HIP_PLATFORM_AMD__)
+    bool            m_hipGraphFallbackNotified{false};
+#endif
     // for full-slot
     CUgraph         m_fullSlotGraph;
     CUgraphExec     m_fullSlotGraphExec;

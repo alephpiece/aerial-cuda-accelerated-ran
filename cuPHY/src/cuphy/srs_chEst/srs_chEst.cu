@@ -22,11 +22,15 @@
 #include <cooperative_groups/reduce.h>
 #include "math_utils.cuh"
 #include "cuda_fp16.h"
+#if !defined(__HIP_PLATFORM_AMD__)
 #include "mma.h"
+#endif
 #include <assert.h>
 
 // For wmma
+#if !defined(__HIP_PLATFORM_AMD__)
 using namespace nvcuda;
+#endif
 
 namespace cg = cooperative_groups;
 #define USE_SRS_ATOMIC_REDUCTION 1 // flag used to choose between 2-stage cg::reduction vs using atomic combined with cg::reduction
@@ -1960,7 +1964,11 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
        // Each antenna port should have a unique csIdx for correct channel estimation.
        // But atomicCAS is used if L2 misconfigures and duplicates occur, results may be invalid in these cases.
        //csIdx2UeIdxLut[csIdx]    = ueIdxWithinBlock;                       // overwrite
-       atomicCAS(&csIdx2UeIdxLut[csIdx],INVALID_UE_IDX, ueIdxWithinBlock);
+#if defined(__HIP_PLATFORM_AMD__)
+       cuphyHipAtomicCAS16(&csIdx2UeIdxLut[csIdx], INVALID_UE_IDX, ueIdxWithinBlock);
+#else
+       atomicCAS(&csIdx2UeIdxLut[csIdx], INVALID_UE_IDX, ueIdxWithinBlock);
+#endif
    }
    __syncthreads();
 
@@ -2158,7 +2166,7 @@ static inline __device__ void warpFourierTransform(const uint32_t THREAD_IDX, __
             __half2 twiddleValue = pTwiddleFactors[idxWithinFourierBlock];
             sigValue           = complex_mul(sigValue, pTwiddleFactors[idxWithinFourierBlock]);
             butterflyInputIdx -= 2*fourierBlockSize;
-            butterflySgn       = {static_cast<__half>(-1), static_cast<__half>(-1)};
+            butterflySgn       = __float2half2_rn(-1.0f);
         }
 
         // load butterfly input:

@@ -66,12 +66,13 @@ namespace
     template <int                                                                BG_,
               class                                                              TKernelParams,
               typename                                                           TLLR,
-              template <typename, int, template<typename, typename> class> class TLoader>
+              template <typename, int, template<typename, typename> class> class TLoader,
+              int MAX_PARITY_ROWS_ = ldpc2::max_parity_nodes<BG_>::value>
     struct ldpc2_reg_index_fp_desc_dyn_kernel_config
     {
         static constexpr int BG              = BG_;
         static constexpr int MIN_PARITY_ROWS = 4;
-        static constexpr int MAX_PARITY_ROWS = ldpc2::max_parity_nodes<BG>::value;
+        static constexpr int MAX_PARITY_ROWS = MAX_PARITY_ROWS_;
 
         typedef TKernelParams                   kernel_params_t;
         
@@ -105,6 +106,43 @@ namespace
                                                   MIN_PARITY_ROWS,
                                                   MAX_PARITY_ROWS> sched_t;
     };
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // Compact gfx936 configuration: the dedicated Z=8/16/32 launch maps one
+    // complete codeword to one CTA, so every lane has a valid APP address.
+    // Remove the generic multi-codeword bounds predicate from each edge load
+    // and store while retaining the same min-sum row processor.
+    template <int BG_, int MAX_PARITY_ROWS_>
+    struct ldpc2_reg_index_fp_desc_dyn_compact_kernel_config
+    {
+        static constexpr int BG              = BG_;
+        static constexpr int MIN_PARITY_ROWS = 4;
+        static constexpr int MAX_PARITY_ROWS = MAX_PARITY_ROWS_;
+        typedef cuphyLDPCDecodeConfigDesc_t kernel_params_t;
+        typedef cC2V_index<__half,
+                           BG,
+                           sign_mgr_t,
+                           min_sum_update_half_0,
+                           app_loader,
+                           app_writer> C2V_t;
+        typedef ldpc2::c2v_cache_register<BG,
+                                          MAX_PARITY_ROWS,
+                                          C2V_t,
+                                          c2v_storage_t,
+                                          kernel_params_t> c2v_cache_t;
+        typedef ldpc2::llr_loader_variable_batch<__half, 4, llr_op_clamp> llr_loader_t;
+        typedef typename llr_loader_t::app_buf_t app_buf_t;
+        typedef ldpc2::ldpc_schedule_dynamic_desc<BG,
+                                                  app_loc_t<BG_>,
+                                                  c2v_cache_t,
+                                                  kernel_params_t,
+                                                  typename app_loc_t<BG_>::bg_desc_t,
+                                                  MIN_PARITY_ROWS,
+                                                  MAX_PARITY_ROWS> sched_t;
+    };
+
+#endif
+
 } // namespace
 
 
@@ -270,6 +308,9 @@ void ldpc2_BG1_reg_index_fp_desc_dyn_small_tb(cuphyLDPCDecodeDesc_t decodeDesc, 
     for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
     {
         sched.do_iteration();
+#if defined(__HIP_PLATFORM_AMD__)
+        if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
+#endif
     }
 
     //------------------------------------------------------------------
@@ -329,6 +370,9 @@ void ldpc2_BG2_reg_index_fp_desc_dyn_small_tb(cuphyLDPCDecodeDesc_t decodeDesc, 
     for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
     {
         sched.do_iteration();
+#if defined(__HIP_PLATFORM_AMD__)
+        if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
+#endif
     }
 
     //------------------------------------------------------------------
@@ -343,6 +387,58 @@ void ldpc2_BG2_reg_index_fp_desc_dyn_small_tb(cuphyLDPCDecodeDesc_t decodeDesc, 
         ldpc_dec_soft_output_multi(decodeDesc, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem), mconfig);
     }
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+////////////////////////////////////////////////////////////////////////
+// BG2 latency specialization for configurations with <= 23 parity rows.
+extern "C"
+__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
+void ldpc2_BG2_reg_index_fp_desc_dyn_small_23_tb(cuphyLDPCDecodeDesc_t decodeDesc,
+                                                 app_loc_t<2>::bg_desc_t bgdesc)
+{
+    extern __shared__ char smem[];
+    typedef ldpc2_reg_index_fp_desc_dyn_compact_kernel_config<2, 23> kernel_config_t;
+
+    kernel_config_t::llr_loader_t::load_sync(smem, decodeDesc, blockIdx.x);
+    const int SMEM_OFFSET = static_cast<int>(__cvta_generic_to_shared(smem));
+    kernel_config_t::sched_t sched(decodeDesc.config, bgdesc, SMEM_OFFSET, threadIdx.x);
+    for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
+    {
+        sched.do_iteration_23();
+        if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
+    }
+
+    // This specialization launches exactly one Z=8/16/32 codeword per CTA on
+    // gfx936.  The generic small-Z output helper requires a full logical
+    // Warp32 for ballot packing, whereas the decoder needs only Z threads.
+    // Pack the same hard decisions directly so the check-node work can use a
+    // compact CTA without changing output bits or decoding semantics.
+    ldpc_dec_output_params<__half> output_params(decodeDesc, blockIdx.x);
+    const __half* app_smem = reinterpret_cast<const __half*>(smem);
+    for(int word_idx = static_cast<int>(threadIdx.x);
+        word_idx < output_params.out_words_per_cw;
+        word_idx += static_cast<int>(blockDim.x))
+    {
+        uint32_t output_word = 0;
+        #pragma unroll
+        for(int bit = 0; bit < 32; ++bit)
+        {
+            const int app_idx = word_idx * 32 + bit;
+            if(app_idx < output_params.num_cw_bits && llr_hard_decision(app_smem[app_idx]))
+            {
+                output_word |= (uint32_t{1} << bit);
+            }
+        }
+        output_params.dst_gmem[word_idx] = output_word;
+    }
+    if(0 != (decodeDesc.config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS))
+    {
+        ldpc_dec_soft_output(decodeDesc,
+                             reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
+    }
+}
+
+#endif
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_reg_index_fp_desc_dyn_small_fp32()
@@ -505,6 +601,9 @@ void ldpc2_BG1_reg_index_fp_desc_dyn_small_tb_fp32(cuphyLDPCDecodeDesc_t decodeD
     for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
     {
         sched.do_iteration();
+#if defined(__HIP_PLATFORM_AMD__)
+        if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
+#endif
     }
 
     //------------------------------------------------------------------
@@ -564,6 +663,9 @@ void ldpc2_BG2_reg_index_fp_desc_dyn_small_tb_fp32(cuphyLDPCDecodeDesc_t decodeD
     for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
     {
         sched.do_iteration();
+#if defined(__HIP_PLATFORM_AMD__)
+        if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
+#endif
     }
 
     //------------------------------------------------------------------
@@ -733,8 +835,16 @@ cuphyStatus_t reg_index_fp_desc_dyn_small::decode_tb(ldpc::decoder&             
     assert((0 == (decodeDesc.config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS)) ||
            (decodeDesc.llr_output[0].addr));
     //------------------------------------------------------------------
-    const int NUM_CW          = ldpc::decoder::get_total_num_codewords(decodeDesc);
+    const int NUM_CW = ldpc::decoder::get_total_num_codewords(decodeDesc);
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool USE_COMPACT_BG2 = decodeDesc.config.BG == 2 &&
+                                 decodeDesc.config.num_parity_nodes <= 23 &&
+                                 (decodeDesc.config.Z == 8 || decodeDesc.config.Z == 16 ||
+                                  decodeDesc.config.Z == 32);
+    const int THREADS_PER_CTA = USE_COMPACT_BG2 ? decodeDesc.config.Z : MAX_THREADS_PER_CTA;
+#else
     const int THREADS_PER_CTA = MAX_THREADS_PER_CTA;
+#endif
     const int CW_PER_CTA      = THREADS_PER_CTA / decodeDesc.config.Z;
     //------------------------------------------------------------------
     dim3 grdDim((NUM_CW + (CW_PER_CTA - 1)) / CW_PER_CTA);
@@ -778,11 +888,20 @@ cuphyStatus_t reg_index_fp_desc_dyn_small::decode_tb(ldpc::decoder&             
                 const app_loc_t<2>::bg_desc_t* bgdesc = app_loc_t<2>::get_bg_desc_small(decodeDesc.config.Z);
                 if(!bgdesc) break;
                 
-                DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_reg_index_fp_desc_dyn_small_tb, blkDim, SHMEM_SIZE);
-                
                 //------------------------------------------------------------------
                 // Launch the kernel
-                ldpc2_BG2_reg_index_fp_desc_dyn_small_tb<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(decodeDesc, *bgdesc);
+#if defined(__HIP_PLATFORM_AMD__)
+                if(USE_COMPACT_BG2)
+                {
+                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_reg_index_fp_desc_dyn_small_23_tb, blkDim, SHMEM_SIZE);
+                    ldpc2_BG2_reg_index_fp_desc_dyn_small_23_tb<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(decodeDesc, *bgdesc);
+                }
+                else
+#endif
+                {
+                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_reg_index_fp_desc_dyn_small_tb, blkDim, SHMEM_SIZE);
+                    ldpc2_BG2_reg_index_fp_desc_dyn_small_tb<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(decodeDesc, *bgdesc);
+                }
                 s = CUPHY_STATUS_SUCCESS;
             }
             break;
@@ -923,10 +1042,16 @@ cuphyStatus_t reg_index_fp_desc_dyn_small::get_launch_config(const ldpc::decoder
                                                              cuphyLDPCDecodeLaunchConfig_t& launchConfig)
 {
     const int NUM_CW           = ldpc::decoder::get_total_num_codewords(launchConfig.decode_desc);
-    const int THREADS_PER_CTA  = MAX_THREADS_PER_CTA;
     const int Z                = launchConfig.decode_desc.config.Z;
     const int BG               = launchConfig.decode_desc.config.BG;
     const int NUM_PARITY_NODES = launchConfig.decode_desc.config.num_parity_nodes;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool USE_COMPACT_BG2 = BG == 2 && NUM_PARITY_NODES <= 23 &&
+                                 (Z == 8 || Z == 16 || Z == 32);
+    const int THREADS_PER_CTA  = USE_COMPACT_BG2 ? Z : MAX_THREADS_PER_CTA;
+#else
+    const int THREADS_PER_CTA  = MAX_THREADS_PER_CTA;
+#endif
     const int MAX_PARITY_NODES = (1 == BG)                  ?
                                  max_parity_nodes<1>::value :
                                  max_parity_nodes<2>::value;
@@ -951,7 +1076,7 @@ cuphyStatus_t reg_index_fp_desc_dyn_small::get_launch_config(const ldpc::decoder
 
     //------------------------------------------------------------------
     // Set up launch geometry and the kernel function (driver)
-    #if CUDART_VERSION >= 11000
+    #if CUDART_VERSION >= 11000 || defined(__HIP_PLATFORM_AMD__)
     launchConfig.kernel_node_params_driver.blockDimX = THREADS_PER_CTA;
     launchConfig.kernel_node_params_driver.blockDimY = 1;
     launchConfig.kernel_node_params_driver.blockDimZ = 1;
@@ -966,8 +1091,21 @@ cuphyStatus_t reg_index_fp_desc_dyn_small::get_launch_config(const ldpc::decoder
 
     cudaFunction_t deviceFunction;
     MemtraceDisableScope md;
-    cudaError_t    e = (BG == 1) ?  cudaGetFuncBySymbol(&deviceFunction, (void*)ldpc2_BG1_reg_index_fp_desc_dyn_small_tb): 
-                                    cudaGetFuncBySymbol(&deviceFunction, (void*)ldpc2_BG2_reg_index_fp_desc_dyn_small_tb);
+    cudaError_t e;
+    if(BG == 1)
+    {
+        e = cudaGetFuncBySymbol(&deviceFunction, (void*)ldpc2_BG1_reg_index_fp_desc_dyn_small_tb);
+    }
+#if defined(__HIP_PLATFORM_AMD__)
+    else if(USE_COMPACT_BG2)
+    {
+        e = cudaGetFuncBySymbol(&deviceFunction, (void*)ldpc2_BG2_reg_index_fp_desc_dyn_small_23_tb);
+    }
+#endif
+    else
+    {
+        e = cudaGetFuncBySymbol(&deviceFunction, (void*)ldpc2_BG2_reg_index_fp_desc_dyn_small_tb);
+    }
     if (e != cudaSuccess) 
     {
         return CUPHY_STATUS_INTERNAL_ERROR;

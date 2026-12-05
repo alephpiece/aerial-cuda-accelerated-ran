@@ -33,8 +33,19 @@ void half2_min_sum_update_low(word_t& min1_min0, int& min0_index, word_t new_val
 {
     // Duplicate the low word (expecting instruction swizzle to avoid an explicit instruction)
     word_t v = h0_h0(new_value);
-    
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+
+#if defined(__HIP_PLATFORM_AMD__)
+    const float candidate = fabsf(__half2float(v.f16x2.x));
+    const uint16_t old_min0 = min1_min0.u16x2.x;
+    const float min0 = fabsf(__half2float(min1_min0.f16x2.x));
+    const float min1 = fabsf(__half2float(min1_min0.f16x2.y));
+    if(!(candidate >= min1)) min1_min0.u16x2.y = new_value.u16x2.x;
+    if(!(candidate >= min0)) {
+        min1_min0.u16x2.x = new_value.u16x2.x;
+        min1_min0.u16x2.y = old_min0;
+        min0_index = idx;
+    }
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .pred ltmin0, ltmin1;\n\t\t"
@@ -84,8 +95,19 @@ void half2_min_sum_update_high(word_t& min1_min0, int& min0_index, word_t new_va
 {
     // Duplicate the high word (expecting instruction swizzle to avoid an explicit instruction)
     word_t v = h1_h1(new_value);
-    
-#if ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
+
+#if defined(__HIP_PLATFORM_AMD__)
+    const float candidate = fabsf(__half2float(v.f16x2.x));
+    const uint16_t old_min0 = min1_min0.u16x2.x;
+    const float min0 = fabsf(__half2float(min1_min0.f16x2.x));
+    const float min1 = fabsf(__half2float(min1_min0.f16x2.y));
+    if(!(candidate >= min1)) min1_min0.u16x2.y = new_value.u16x2.y;
+    if(!(candidate >= min0)) {
+        min1_min0.u16x2.x = new_value.u16x2.y;
+        min1_min0.u16x2.y = old_min0;
+        min0_index = idx;
+    }
+#elif ((__CUDACC_VER_MAJOR__ == 10) && (__CUDACC_VER_MINOR__ >= 2)) || (__CUDACC_VER_MAJOR__ >= 11)
     LDPC2_ASM("\t"
               "{\n\t\t"
               ".reg .pred ltmin0, ltmin1;\n\t\t"

@@ -389,6 +389,7 @@ int main(int argc, char* argv[])
     }
     catch(std::exception& e)
     {
+        std::fprintf(stderr, "PRACH exception: %s\n", e.what());
         if(log_thread_id < 0)
         {
             log_thread_id = nvlog_fmtlog_init(nvlog_yaml_file, log_name.c_str(),NULL);

@@ -213,9 +213,13 @@ void zeroRangeVec(T_OUT* __restrict__ out,
     // Each global lane writes vector chunks: j = tid; j < vecCount; j += stride
     for(uint32_t j = tid; j < vecCount; j += stride)
     {
+#if defined(__HIP_PLATFORM_AMD__)
+        ptrVec[j] = uint4{0u, 0u, 0u, 0u};
+#else
         //ptrVec[j] = {0u, 0u, 0u, 0u}; // 128-bit zero
         // slightly lower L1 pollution using .cs (evict-first) policy
         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(ptrVec + j), "r"(0), "r"(0), "r"(0), "r"(0));
+#endif
     }
 
     // ----- Tail: scalar store of leftovers (remaining elements < ELEMS_PER_VEC) -----
@@ -1039,12 +1043,32 @@ void puschRxRateMatch::setup(uint16_t                          nSchUes,         
     // Setup Launch Geometry
     uint32_t EMax = 0; // max number of encoded bits per CB
     uint32_t CMax = 0; // max number of CBs per TB
+    pLaunchCfg->enableResetBuffer = 0;
+    pLaunchCfg->enableClampBuffer = 0;
     for(uint32_t i = 0; i < nSchUes; ++i)
     {
         uint16_t ueIdx = pSchUserIdxsCpu[i];
         CMax           = CMax < pTbPrmsCpu[ueIdx].num_CBs ? pTbPrmsCpu[ueIdx].num_CBs : CMax;
         uint32_t Eh    = pTbPrmsCpu[ueIdx].Nl * pTbPrmsCpu[ueIdx].Qm * ceilf(float(pTbPrmsCpu[ueIdx].encodedSize) / float(pTbPrmsCpu[ueIdx].Nl * pTbPrmsCpu[ueIdx].Qm * pTbPrmsCpu[ueIdx].num_CBs));
         EMax           = EMax < Eh ? Eh : EMax;
+
+        // Both auxiliary kernels immediately return when no circular-buffer
+        // location can receive more than one contribution.  Record that fact
+        // on the CPU so the streams launcher can omit two no-op dispatches.
+        // Eh is the largest E among this TB's code blocks, so a non-positive
+        // bound proves that every CB takes the early-return path.
+        const int maxPotentialRace = static_cast<int>(Eh) +
+                                     2 * static_cast<int>(pTbPrmsCpu[ueIdx].F) +
+                                     static_cast<int>(pTbPrmsCpu[ueIdx].k0) -
+                                     static_cast<int>(pTbPrmsCpu[ueIdx].Ncb);
+        if(maxPotentialRace > 0)
+        {
+            pLaunchCfg->enableClampBuffer = 1;
+            if(pTbPrmsCpu[ueIdx].ndi)
+            {
+                pLaunchCfg->enableResetBuffer = 1;
+            }
+        }
     }
 
     // using larger block size could result in load imbalance in some cases and lower occupancy

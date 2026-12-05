@@ -3169,6 +3169,7 @@ typedef struct
     CUDA_KERNEL_NODE_PARAMS kernelNodeParamsDriver;
     void*                   desc;
     void*                   kernelArgs[1];
+    uint8_t                 enabled;
 } cuphyPuschRxCrcDecodeLaunchCfg_t;
 
 /******************************************************************/ /**
@@ -3366,6 +3367,8 @@ typedef struct
     CUDA_KERNEL_NODE_PARAMS clampKernelNodeParamsDriver;     // Clamp buffer kernel (launched last)
     void*                   desc;
     void*                   kernelArgs[1];
+    uint8_t                 enableResetBuffer;               // At least one CB needs the reset pass
+    uint8_t                 enableClampBuffer;               // At least one CB needs the clamp pass
 } cuphyPuschRxRateMatchLaunchCfg_t;
 
 /******************************************************************/ /**

@@ -21,6 +21,7 @@
 #include <string>
 #include <unistd.h>
 #include <cstdlib>
+#include <cstring>
 
 #define TAG (NVLOG_TAG_BASE_NVLOG + 10) // "NVLOG.EXIT_HANDLER"
 
@@ -53,7 +54,9 @@ void* exit_handler::exit_watchdog_thread_func(void* arg)
     NVLOGC_FMT(TAG, "[exit_watchdog] thread closed FMT log after and force exit");
 
     // If the main thread is still not exited after watchdog sleep, print a warning log and force exit
+#ifdef NVIPC_FMTLOG_ENABLE
     nvlog_fmtlog_close();
+#endif
 
     char ts[NVLOG_TIME_STRING_LEN] = {'\0'};
     nvlog_gettimeofday_string(ts, NVLOG_TIME_STRING_LEN);

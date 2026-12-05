@@ -1206,12 +1206,14 @@ void puschRxCrcDecode::setup(uint16_t                          nSchUes,
     uint32_t nTbs          = nSchUes;
     uint32_t maxNCBsPerTB  = 0;
     uint32_t maxTBByteSize = 0;
+    bool     needsTbCrcKernel = false;
 
     for(int i = 0; i < nTbs; ++i)
     {
         uint16_t ueIdx = pSchUserIdxsCpu[i];
         maxNCBsPerTB  = pTbPrmsCpu[ueIdx].num_CBs > maxNCBsPerTB ? pTbPrmsCpu[ueIdx].num_CBs : maxNCBsPerTB;
         maxTBByteSize = pTbPrmsCpu[ueIdx].nDataBytes > maxTBByteSize ? pTbPrmsCpu[ueIdx].nDataBytes : maxTBByteSize;
+        needsTbCrcKernel |= pTbPrmsCpu[ueIdx].num_CBs > 1;
     }
 
     uint32_t tbSize = (maxTBByteSize + sizeof(uint32_t) - 1) / sizeof(uint32_t);
@@ -1233,6 +1235,7 @@ void puschRxCrcDecode::setup(uint16_t                          nSchUes,
     pCbCrcLaunchCfg->kernelNodeParamsDriver.kernelParams   = &(pCbCrcLaunchCfg->kernelArgs[0]);
     pCbCrcLaunchCfg->kernelNodeParamsDriver.sharedMemBytes = sizeof(uint32_t) * crc::WARP_SIZE;
     pCbCrcLaunchCfg->kernelNodeParamsDriver.extra          = nullptr;
+    pCbCrcLaunchCfg->enabled                               = 1;
 
     dim3 tbCrcGridDim((tbSize + crc::GLOBAL_BLOCK_SIZE - 1) / crc::GLOBAL_BLOCK_SIZE, nTbs, 1);
     dim3 tbCrcBlockDim(crc::GLOBAL_BLOCK_SIZE, 1, 1);
@@ -1251,4 +1254,8 @@ void puschRxCrcDecode::setup(uint16_t                          nSchUes,
     pTbCrcLaunchCfg->kernelNodeParamsDriver.kernelParams   = &(pTbCrcLaunchCfg->kernelArgs[0]);
     pTbCrcLaunchCfg->kernelNodeParamsDriver.sharedMemBytes = sizeof(uint32_t) * crc::WARP_SIZE;
     pTbCrcLaunchCfg->kernelNodeParamsDriver.extra          = nullptr;
+    // The CB kernel computes the TB CRC directly for a single-code-block TB;
+    // the TB kernel's first action is to return for that case.  Avoid a pure
+    // launch-overhead dispatch when every scheduled TB has one code block.
+    pTbCrcLaunchCfg->enabled                               = needsTbCrcKernel ? 1 : 0;
 }

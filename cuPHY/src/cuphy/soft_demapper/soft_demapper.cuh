@@ -21,9 +21,33 @@
 #include "tensor_desc.hpp"
 #include "cuphy_kernel_util.cuh"
 #include "soft_demapper_tables.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "soft_demapper_lut.cuh"
+#endif
 
 namespace soft_demapper
 {
+
+template <class T>
+__device__ __forceinline__ void demapper_tex_lod(cuphy_i::tex_result_v4<T>& res,
+                                                cudaTextureObject_t tex,
+                                                float u, float level)
+{
+#if defined(__HIP_PLATFORM_AMD__)
+    const float4 v = sample_qam_lod(u, level);
+    if constexpr(std::is_same_v<T, float>)
+    {
+        res.x = v.x; res.y = v.y; res.z = v.z; res.w = v.w;
+    }
+    else
+    {
+        res.a.f16x2 = __floats2half2_rn(v.x, v.y);
+        res.b.f16x2 = __floats2half2_rn(v.z, v.w);
+    }
+#else
+    tex_1D_lod_ptx(res, tex, u, level);
+#endif
+}
 
 //**********************************************************************
 // Linear mapping (y = mx + b) from symbol value (x), representing the
@@ -773,8 +797,8 @@ template <typename TSymbolScalar, typename TLLR, int QAM> struct soft_demapper
         tex_result_t res_I, res_Q;
         float2       t;
         t = symbol_to_tex_coords(sym, QAM_traits<QAM>::m, QAM_traits<QAM>::b);
-        tex_1D_lod_ptx(res_I, texObj, t.x, QAM_traits<QAM>::LEVEL);
-        tex_1D_lod_ptx(res_Q, texObj, t.y, QAM_traits<QAM>::LEVEL);
+        demapper_tex_lod(res_I, texObj, t.x, QAM_traits<QAM>::LEVEL);
+        demapper_tex_lod(res_Q, texObj, t.y, QAM_traits<QAM>::LEVEL);
         swizzle_LLRs(grp, res_I, res_Q);
         apply_noise(grp, PAMnoiseVarInv);
     }
@@ -801,7 +825,7 @@ template <typename TSymbolScalar, typename TLLR> struct soft_demapper<TSymbolSca
         // here for now, just to validate that the TEX approach is
         // correct.
         tex_result_t res_I, res_Q;
-        tex_1D_lod_ptx(res_I,
+        demapper_tex_lod(res_I,
                        texObj,
                        symbol_to_tex_coords(sum_components(sym),
                                             QAM_traits<QAM>::m,
@@ -841,7 +865,7 @@ template <typename TSymbolScalar, typename TLLR> struct soft_demapper<TSymbolSca
         // here for now, just to validate that the TEX approach is
         // correct.
         tex_result_t res_I, res_Q;
-        tex_1D_lod_ptx(res_I,
+        demapper_tex_lod(res_I,
                        texObj,
                        symbol_to_tex_coords(sum_components(sym),
                                             QAM_traits<QAM>::m,
@@ -893,8 +917,8 @@ template <typename TSymbolScalar, typename TLLR> struct soft_demapper_any
             tex_result_t res_I, res_Q;
             float2       t;
             t = symbol_to_tex_coords(sym, nBits);
-            tex_1D_lod_ptx(res_I, texObj, t.x, mod_mipmap_level[nBits]);
-            tex_1D_lod_ptx(res_Q, texObj, t.y, mod_mipmap_level[nBits]);
+            demapper_tex_lod(res_I, texObj, t.x, mod_mipmap_level[nBits]);
+            demapper_tex_lod(res_Q, texObj, t.y, mod_mipmap_level[nBits]);
             // Note: doing all swizzles  and noise applications for now, even if the QAM
             // doesn't use them.
             swizzle_LLRs(grp, res_I, res_Q);

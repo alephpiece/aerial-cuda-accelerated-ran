@@ -19,6 +19,11 @@
 
 #include "ldpc2.hpp"
 #include "ldpc2.cuh"
+#include "ldpc2_c2v_cache_global.cuh"
+#include "ldpc2_schedule_fixed.cuh"
+#include "ldpc2_schedule_dynamic.cuh"
+#include "ldpc2_app_address.cuh"
+#include "ldpc2_kernel.cuh"
 #include <float.h>
 
 using namespace ldpc2;

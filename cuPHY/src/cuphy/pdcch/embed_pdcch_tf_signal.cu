@@ -560,8 +560,8 @@ void dbg_print(PdcchParams* h_coreset_params, cuphyPdcchDciPrm_t* h_dci_params, 
         uint32_t N_bundle_phy            = params->rb_coreset * bundles_per_coreset_bit;            // N_bundle_phy counts all of them
         printf("# physical bundles %d, # logical bundles %d\n", N_bundle_phy, N_bundle);
 
-        uint32_t bundle_table[N_bundle] = {0};
-        uint32_t bundle_map[N_bundle]   = {0};
+        std::vector<uint32_t> bundle_table(N_bundle, 0);
+        std::vector<uint32_t> bundle_map(N_bundle, 0);
 
         // Map all logical bundles (i.e., allocated ones) to physical ones
         int log_bundle_id = 0;
@@ -609,7 +609,7 @@ void dbg_print(PdcchParams* h_coreset_params, cuphyPdcchDciPrm_t* h_dci_params, 
         {
             //PdcchDciParams dci_params = params->pDciParams[i];
             cuphyPdcchDciPrm_t dci_params                    = h_dci_params[i + params->dciStartIdx];
-            uint32_t           used_bundle_map[N_bundle_phy] = {0};
+            std::vector<uint32_t> used_bundle_map(N_bundle_phy, 0);
             for(int j = 0; j < dci_params.aggr_level; j++)
             {
                 for(int used_bundle = 0; used_bundle < 6 / params->bundle_size; used_bundle++)
@@ -871,4 +871,3 @@ cuphyStatus_t cuphyPdcchPipelinePrepare(void*                   h_input_w_crc_ad
 
     return status;
 }
-

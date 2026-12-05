@@ -329,7 +329,7 @@ __global__ void rssiMeasKernel(puschRxRssiDynDescr_t* pDynDescr)
         for( uint32_t scIdx = thrdIdx + blockIdx.x*nThrds; scIdx < nSc; scIdx += nThrds*gridDim.x ) {
           uint32_t absScIdx = startSc + scIdx;
           TComplexCompute rxSample = type_convert<TComplexCompute>(tDataRx(absScIdx, symbLocIdx, rxAntIdx));
-          pwr += cuReal(rxSample*cuConj(rxSample));
+          pwr += cuReal(cuCmulf(rxSample, cuConjf(rxSample)));
     
 #ifdef ENABLE_DEBUG
           printf("rssiMeasKernel: rxSample[%d][%d][%d][%d] %f+j%f pwr %f\n",
@@ -840,7 +840,7 @@ nt.strides[0]);
       for ( uint32_t idx=startIdx + thrdGrdIdx; idx<loopLimit; idx+=stride ) 
       {
         signal = type_convert<TComplexCompute>( *(pStart+idx) );
-        pwr   += cuReal(signal*cuConj(signal));
+        pwr   += cuReal(cuCmulf(signal, cuConjf(signal)));
 
 #ifdef ENABLE_DEBUG
         uint32_t rxAntIdx = idx%nRxAnt;
@@ -1104,7 +1104,7 @@ __global__ void rsrpMeasWithoutPostEqMeasKernel_v1(puschRxRsrpDynDescr_t* pDynDe
       for ( uint32_t idx=startIdx + thrdGrdIdx; idx<loopLimit; idx+=stride ) 
       {
         signal = type_convert<TComplexCompute>( *(pStart+idx) );
-        pwr   += cuReal(signal*cuConj(signal));
+        pwr   += cuReal(cuCmulf(signal, cuConjf(signal)));
       }
 
     }
@@ -1284,7 +1284,7 @@ __global__ void sinrMeasEarlyHarqKernel_v1(puschRxRsrpDynDescr_t* pDynDescr)
       // this is the long loop over all [nRxAnt * nLayers * nSc * nTimeChEst]                                                                                                               
       for ( uint32_t idx=thrdGrdIdx; idx<loopLimit; idx+=stride ) {
         signal = type_convert<TComplexCompute>( *(pStart+idx) );
-        pwr   += cuReal(signal*cuConj(signal));
+        pwr   += cuReal(cuCmulf(signal, cuConjf(signal)));
 
       }
 

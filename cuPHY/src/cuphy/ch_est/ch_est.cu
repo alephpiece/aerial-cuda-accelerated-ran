@@ -31,7 +31,9 @@
  #include "constants.hpp"
  #include "math_utils.cuh"
  #include "cuda_fp16.h"
+#if !defined(__HIP_PLATFORM_AMD__)
  #include "mma.h"
+#endif
 
 #include "pusch_start_kernels.hpp"
 
@@ -205,22 +207,23 @@
  template <typename T> CUDA_BOTH_INLINE T         cuGet(float,float);
  template <>           CUDA_BOTH_INLINE cuComplex cuGet<cuComplex>(float x, float y) { return make_cuComplex(x,y); }
 
+#if !defined(__HIP_PLATFORM_AMD__)
  static CUDA_BOTH_INLINE cuComplex operator+=(cuComplex &x, cuComplex y)       { x = cuCaddf(x, y); return x; };
  static CUDA_BOTH_INLINE cuComplex operator*(cuComplex x, int y)               { return(make_cuComplex(cuCrealf(x)*float(y), cuCimagf(x)*float(y))); }
  static CUDA_BOTH_INLINE cuComplex operator*(cuComplex x, float y)             { return(make_cuComplex(cuCrealf(x)*y, cuCimagf(x)*y)); }
  static CUDA_BOTH_INLINE cuComplex operator*=(cuComplex &x, const cuComplex y) { x = cuCmulf(x, y); return x; };
-
- // #ifdef ENABLE_DEBUG
- static CUDA_BOTH_INLINE cuComplex operator*(cuComplex x, cuComplex y) { return(cuCmulf(x, y)); }
- // #endif
+ static CUDA_BOTH_INLINE cuComplex operator*(cuComplex x, cuComplex y)         { return(cuCmulf(x, y)); }
+#endif
 
  //static CUDA_BOTH_INLINE float cuReal(cuComplex x) { return(cuCrealf(x)); }
  //static CUDA_BOTH_INLINE float cuImag(cuComplex x) { return(cuCimagf(x)); }
  static CUDA_BOTH_INLINE cuComplex cuConj(cuComplex x) { return(cuConjf(x)); }
 
+#if !defined(__HIP_PLATFORM_AMD__)
  static CUDA_BOTH_INLINE cuComplex operator+(cuComplex x, cuComplex y) { return(cuCaddf(x, y)); }
  static CUDA_BOTH_INLINE cuComplex operator-(cuComplex x, cuComplex y) { return(cuCsubf(x, y)); }
  static CUDA_BOTH_INLINE cuComplex operator*(float y, cuComplex x)     { return(make_cuComplex(cuCrealf(x)*y, cuCimagf(x)*y)); }
+#endif
 
  #if 0
  static CUDA_BOTH_INLINE float cuReal(cuComplex x) { return(cuCrealf(x)); }
@@ -808,10 +811,11 @@ static inline __device__ float2 gen_pusch_dftsofdm_descrcode(uint16_t M_ZC, uint
 
          TComplexCompute descrCode =
              cuConj(cuGet<TComplexCompute>((1 - 2 * descrIBit) * RECIPROCAL_SQRT2, (1 - 2 * descrQBit) * RECIPROCAL_SQRT2));
-         TComplexCompute descrShiftSeq = shiftSeq * descrCode;
+         TComplexCompute descrShiftSeq = complex_mul(shiftSeq, descrCode);
 
  #ifdef ENABLE_DEBUG
-         TComplexCompute descrShiftPilot = shPilots(DMRS_TONE_IDX, i, DMRS_GRID_IDX) * descrShiftSeq;
+         TComplexCompute descrShiftPilot =
+             complex_mul(shPilots(DMRS_TONE_IDX, i, DMRS_GRID_IDX), descrShiftSeq);
          printf("descrShiftAbsIdx: %d, shPilots[%d][%d][%d] (%f+j%f) * DescrShiftSeq[%d][%d] (%f+j%f) = %f+j%f, ShiftSeq = %f+j%f, DescrCode = %f+j%f, descrIQ (%d,%d) descrWordIdx %d descrBitIdx %d\n",
                 DMRS_DESCR_SHIFT_SEQ_ABS_IDX,
                 DMRS_TONE_IDX,
@@ -889,7 +893,10 @@ static inline __device__ float2 gen_pusch_dftsofdm_descrcode(uint16_t M_ZC, uint
              // For first tOCC (i = 0) output, multiply all DMRS symbols with +1 and average
              // For second tOCC (i = 1) output, multiply even DMRS symbols with +1, odd DMRS symbols with -1 and average
              int32_t sign = (-(i & j)) | 1;
-             avg[tOCCIdx] += (shPilots(DMRS_TONE_IDX, j, DMRS_GRID_IDX) * (sign * AVG_SCALE));
+             const TComplexCompute scaledPilot =
+                 real_mul(shPilots(DMRS_TONE_IDX, j, DMRS_GRID_IDX), sign * AVG_SCALE);
+             avg[tOCCIdx] = make_cuComplex(avg[tOCCIdx].x + scaledPilot.x,
+                                           avg[tOCCIdx].y + scaledPilot.y);
  #ifdef ENABLE_DEBUG
              TComplexCompute prod = (shPilots(DMRS_TONE_IDX, j, DMRS_GRID_IDX) * (sign * AVG_SCALE));
              printf("sign*AVG_SCALE %f Pilot[%d][%d][%d] = %f+j%f avg[%d] = %f+j%f, prod = %f+j%f\n",
@@ -963,7 +970,8 @@ static inline __device__ float2 gen_pusch_dftsofdm_descrcode(uint16_t M_ZC, uint
          for(uint32_t j = 0; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; ++j)
          {
              TCompute interpCoef = type_convert<TCompute>(tFreqInterpCoefs(DMRS_INTERP_TONE_IDX + gridShiftIdx, j, filtIdx));
-             innerProd += (shH(j, i, DMRS_GRID_IDX) * interpCoef);
+             const TComplexCompute term = real_mul(shH(j, i, DMRS_GRID_IDX), interpCoef);
+             innerProd = make_cuComplex(innerProd.x + term.x, innerProd.y + term.y);
          }
          // Wait for all threads to complete their inner products before updating the shared memory inplace
          // The sync is needed because shPilots and shH are overlaid.
@@ -1022,11 +1030,13 @@ static inline __device__ float2 gen_pusch_dftsofdm_descrcode(uint16_t M_ZC, uint
             uint32_t j = OCCIdx[i] & 0x3;
             uint32_t k = (OCCIdx[i] >> 2) & 0x1;
             if (DMRS_GRID_IDX == k) {
-                shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) *=
-                type_convert<TComplexCompute>(tUnShiftSeq(CLUSTER_INTERP_TONE_IDX + gridShiftIdx)); //INTERP_DMRS_ABS_TONE_IDX
+                shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) = complex_mul(
+                    shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX),
+                    type_convert<TComplexCompute>(tUnShiftSeq(CLUSTER_INTERP_TONE_IDX + gridShiftIdx))); //INTERP_DMRS_ABS_TONE_IDX
                 if(nDmrsCdmGrpsNoData==1)
                 {
-                    shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) *= cuGet<TComplexCompute>(SQRT2, 0.0f);
+                    shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) = real_mul(
+                        shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX), SQRT2);
                 }
 #ifndef CH_EST_COALESCED_WRITE
                 tHEst(BS_ANT_IDX, i, INTERP_DMRS_ABS_TONE_IDX, NH_IDX) =
@@ -2639,7 +2649,7 @@ template <typename TStorage,
 
              TComplexCompute descrCode =
                  cuConj(cuGet<TComplexCompute>((1 - 2 * descrIBit) * RECIPROCAL_SQRT2, (1 - 2 * descrQBit) * RECIPROCAL_SQRT2));
-             TComplexCompute descrShiftSeq = shiftSeq * descrCode;
+             TComplexCompute descrShiftSeq = complex_mul(shiftSeq, descrCode);
 
 #ifdef ENABLE_DEBUG
              TComplexCompute descrShiftPilot = shPilots(DMRS_TONE_IDX, i, DMRS_GRID_IDX) * descrShiftSeq;
@@ -2696,7 +2706,8 @@ template <typename TStorage,
                  tDbg(DMRS_DESCR_SHIFT_SEQ_ABS_IDX, i, 0, 0) = type_convert<TComplexStorage>(descrCode);
              }
 #endif // ENABLE_DEBUG
-             shPilots(DMRS_TONE_IDX, i, DMRS_GRID_IDX) *= descrShiftSeq;
+             shPilots(DMRS_TONE_IDX, i, DMRS_GRID_IDX) = complex_mul(
+                 shPilots(DMRS_TONE_IDX, i, DMRS_GRID_IDX), descrShiftSeq);
          }
          else if(enableTfPrcd==1)
          {
@@ -2753,7 +2764,8 @@ template <typename TStorage,
 #else
                float2 descrCode = gen_pusch_dftsofdm_descrcode(M_ZC, rIdx, u, v, nPrb);
 #endif
-               TComplexCompute descrShiftSeq = shiftSeq * cuConj(cuGet<TComplexCompute>(descrCode.x, descrCode.y));
+               TComplexCompute descrShiftSeq = complex_mul(
+                   shiftSeq, cuConj(cuGet<TComplexCompute>(descrCode.x, descrCode.y)));
                shPilots(DMRS_TONE_IDX, i, DMRS_GRID_IDX) *= descrShiftSeq;
          }
      } // for(uint32_t i = 0; i < N_DMRS_SYMS; ++i)
@@ -2778,7 +2790,10 @@ template <typename TStorage,
              // For first tOCC (i = 0) output, multiply all DMRS symbols with +1 and average
              // For second tOCC (i = 1) output, multiply even DMRS symbols with +1, odd DMRS symbols with -1 and average
              int32_t sign = (-(i & j)) | 1;
-             avg[tOCCIdx] += (shPilots(DMRS_TONE_IDX, j, DMRS_GRID_IDX) * (sign * AVG_SCALE));
+             const TComplexCompute scaledPilot =
+                 real_mul(shPilots(DMRS_TONE_IDX, j, DMRS_GRID_IDX), sign * AVG_SCALE);
+             avg[tOCCIdx] = make_cuComplex(avg[tOCCIdx].x + scaledPilot.x,
+                                           avg[tOCCIdx].y + scaledPilot.y);
  #ifdef ENABLE_DEBUG
              TComplexCompute prod = (shPilots(DMRS_TONE_IDX, j, DMRS_GRID_IDX) * (sign * AVG_SCALE));
              printf("sign*AVG_SCALE %f Pilot[%d][%d][%d] = %f+j%f avg[%d] = %f+j%f, prod = %f+j%f\n",
@@ -2852,7 +2867,8 @@ template <typename TStorage,
          for(uint32_t j = 0; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; ++j)
          {
              TCompute interpCoef = type_convert<TCompute>(tFreqInterpCoefs(DMRS_INTERP_TONE_IDX + gridShiftIdx, j, filtIdx));
-             innerProd += (shH(j, i, DMRS_GRID_IDX) * interpCoef);
+             const TComplexCompute term = real_mul(shH(j, i, DMRS_GRID_IDX), interpCoef);
+             innerProd = make_cuComplex(innerProd.x + term.x, innerProd.y + term.y);
          }
          // Wait for all threads to complete their inner products before updating the shared memory inplace
          // The sync is needed because shPilots and shH are overlaid
@@ -2909,11 +2925,13 @@ template <typename TStorage,
             uint32_t j = OCCIdx[i] & 0x3;
             uint32_t k = (OCCIdx[i] >> 2) & 0x1;
             if (DMRS_GRID_IDX == k) {
-                shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) *=
-                type_convert<TComplexCompute>(tUnShiftSeq(CLUSTER_INTERP_TONE_IDX + gridShiftIdx)); //INTERP_DMRS_ABS_TONE_IDX
+                shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) = complex_mul(
+                    shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX),
+                    type_convert<TComplexCompute>(tUnShiftSeq(CLUSTER_INTERP_TONE_IDX + gridShiftIdx))); //INTERP_DMRS_ABS_TONE_IDX
                 if(nDmrsCdmGrpsNoData==1)
                 {
-                    shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) *= cuGet<TComplexCompute>(SQRT2, 0.0f);
+                    shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX) = real_mul(
+                        shH(DMRS_INTERP_TONE_IDX, j, DMRS_GRID_IDX), SQRT2);
                 }
 #ifndef CH_EST_COALESCED_WRITE
                 tHEst(BS_ANT_IDX, i, INTERP_DMRS_ABS_TONE_IDX, NH_IDX) =
@@ -4302,7 +4320,7 @@ static inline __device__ void warpFourierTransform(const uint32_t THREAD_IDX, __
             __half2 twiddleValue = pTwiddleFactors[idxWithinFourierBlock];
             sigValue           = complex_mul(sigValue, pTwiddleFactors[idxWithinFourierBlock]);
             butterflyInputIdx -= 2*fourierBlockSize;
-            butterflySgn       = {static_cast<__half>(-1), static_cast<__half>(-1)};
+            butterflySgn       = __float2half2_rn(-1.0f);
         }
 
         // load butterfly input:
@@ -4603,7 +4621,9 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
             int8_t descrIBit = (descrWords[j][DMRS_DESCR_SEQ_RD_WORD_IDX] >> DMRS_DESCR_SEQ_RD_BIT_IDX) & 0x1;
             int8_t descrQBit = (descrWords[j][DMRS_DESCR_SEQ_RD_WORD_IDX] >> (DMRS_DESCR_SEQ_RD_BIT_IDX + 1)) & 0x1;
 
-            descramCodeForThread[j] = {RECIPROCAL_SQRT2 * static_cast<__half>((1 - 2 * descrIBit)), -RECIPROCAL_SQRT2 * static_cast<__half>((1 - 2 * descrQBit))};
+            descramCodeForThread[j] = __halves2half2(
+                RECIPROCAL_SQRT2 * static_cast<__half>(1 - 2 * descrIBit),
+                -RECIPROCAL_SQRT2 * static_cast<__half>(1 - 2 * descrQBit));
         }
     }
     __syncthreads();
@@ -4998,7 +5018,7 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
             {
                 for(int antIdx = 0; antIdx < nRxAnt; ++antIdx)
                 {
-                    H_est_sc[ueLayerIdx][antIdx] = {static_cast<__half>(0), static_cast<__half>(0)};
+                    H_est_sc[ueLayerIdx][antIdx] = __float2half2_rn(0.0f);
                 }
             }
 

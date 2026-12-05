@@ -201,6 +201,14 @@ FftKernelHandle prach_get_fft_param(dim3& block_dim, uint& shared_memory_size, u
  template<typename Tscalar, unsigned int FftSize>
 FftKernelHandle prach_get_fft_param_for_arch(unsigned int cudaDeviceArch, dim3& block_dim, uint& shared_memory_size, uint32_t& ffts_per_block) {
     switch(cudaDeviceArch) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // DTK exposes BW100's gfx936 target through CUDA-compatible major/minor
+        // attributes as 9.3, hence the 930 selector.  The HIP cufftdx
+        // compatibility layer uses the tag only to select the already
+        // validated gfx936 block FFT implementation.
+        case  930: return prach_get_fft_param<Tscalar, FftSize,  930>(block_dim, shared_memory_size, ffts_per_block);
+        case  936: return prach_get_fft_param<Tscalar, FftSize,  936>(block_dim, shared_memory_size, ffts_per_block);
+#endif
         // All SM supported by cuFFTDx
         case  700: return prach_get_fft_param<Tscalar, FftSize,  700>(block_dim, shared_memory_size, ffts_per_block);
         case  750: return prach_get_fft_param<Tscalar, FftSize,  750>(block_dim, shared_memory_size, ffts_per_block);

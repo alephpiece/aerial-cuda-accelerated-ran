@@ -71,8 +71,8 @@
 #define NVLOG_MEMFOOT   (NVLOG_TAG_BASE_CUPHY + 32) // "CUPHY.MEMFOOT"
 #define NVLOG_PYAERIAL  (NVLOG_TAG_BASE_CUPHY + 35) // "CUPHY.PYAERIAL"
 
-inline uint32_t format_as(const CUresult e) { return fmt::underlying(e); }
-inline uint32_t format_as(const CUmoduleLoadingMode_enum m) { return fmt::underlying(m); }
+inline uint32_t format_as(const CUresult e) { return static_cast<uint32_t>(e); }
+inline uint32_t format_as(const CUmoduleLoadingMode_enum m) { return static_cast<uint32_t>(m); }
 
 ////////////////////////////////////////////////////////////////////////////
 // cuphyMemoryFootprint
@@ -2479,6 +2479,13 @@ public:
         return idx;
     }
     // clang-format off
+    int attribute(cudaDeviceAttr attr) const
+    {
+        int value = 0;
+        cudaError_t e = cudaDeviceGetAttribute(&value, attr, index_);
+        if(e != cudaSuccess) throw cuda_exception(e);
+        return value;
+    }
     const cudaDeviceProp& properties() const { return properties_; }
     const char*   name()                         const { return properties_.name;                        }
     size_t        total_global_mem_bytes()       const { return properties_.totalGlobalMem;              }
@@ -2487,8 +2494,8 @@ public:
     int           warp_size()                    const { return properties_.warpSize;                    }
     size_t        memory_pitch()                 const { return properties_.memPitch;                    }
     int           max_threads_per_block()        const { return properties_.maxThreadsPerBlock;          }
-    const int3_t& max_threads_dim()              const { return properties_.maxThreadsDim;               }
-    const int3_t& max_grid_size()                const { return properties_.maxGridSize;                 }
+    const auto& max_threads_dim()              const { return properties_.maxThreadsDim;               }
+    const auto& max_grid_size()                const { return properties_.maxGridSize;                 }
     int           clock_rate_kHz()               const { return clockRate_;                              }
     size_t        total_const_mem_bytes()        const { return properties_.totalConstMem;               }
     int           major_version()                const { return properties_.major;                       }
@@ -2504,17 +2511,17 @@ public:
     int           pci_device_ID()                const { return properties_.pciDeviceID;                 }
     int           pci_domain_ID()                const { return properties_.pciDomainID;                 }
     int           tcc_driver()                   const { return properties_.tccDriver;                   }
-    int           async_engine_count()           const { return properties_.asyncEngineCount;            }
-    int           unified_addressing()           const { return properties_.unifiedAddressing;           }
+    int           async_engine_count()           const { return attribute(cudaDevAttrAsyncEngineCount);            }
+    int           unified_addressing()           const { return attribute(cudaDevAttrUnifiedAddressing);           }
     int           memory_clock_rate_kHz()        const { return memoryClockRate_;                        }
     int           memory_bus_width()             const { return properties_.memoryBusWidth;              }
     int           L2_cache_size_bytes()          const { return properties_.l2CacheSize;                 }
     int           max_threads_per_SM()           const { return properties_.maxThreadsPerMultiProcessor; }
-    int           stream_prio_supported()        const { return properties_.streamPrioritiesSupported;   }
-    int           global_L1_cache_supported()    const { return properties_.globalL1CacheSupported;      }
-    int           local_L1_cache_supported()     const { return properties_.localL1CacheSupported;       }
-    size_t        shmem_per_multiprocessor()     const { return properties_.sharedMemPerMultiprocessor;  }
-    int           registers_per_multiprocessor() const { return properties_.regsPerMultiprocessor;       }
+    int           stream_prio_supported()        const { return attribute(cudaDevAttrStreamPrioritiesSupported);   }
+    int           global_L1_cache_supported()    const { return attribute(cudaDevAttrGlobalL1CacheSupported);      }
+    int           local_L1_cache_supported()     const { return attribute(cudaDevAttrLocalL1CacheSupported);       }
+    size_t        shmem_per_multiprocessor()     const { return attribute(cudaDevAttrMaxSharedMemoryPerMultiprocessor);  }
+    int           registers_per_multiprocessor() const { return attribute(cudaDevAttrMaxRegistersPerMultiprocessor);       }
     // clang-format on
     std::string   desc() const
     {
@@ -3729,7 +3736,11 @@ public:
     // Current implementation assumes that all copies have the same copy direction (known at ctor time) and a single attribute
     // Max possible number of copies is also know at this point and relevant vectors are resized accordingly.
     cuphyBatchedMemcpyHelper(size_t  max_copies, batchedMemcpySrcHint src_hint, batchedMemcpyDstHint dst_hint, bool batched_memcpy)
+#if defined(__HIP_PLATFORM_AMD__)
+        : use_batched_memcpy(false), max_memory_copies_count(0)
+#else
         : use_batched_memcpy((CUDA_VERSION >= 12080) && batched_memcpy), max_memory_copies_count(use_batched_memcpy ? max_copies : 0)
+#endif
     {
 
         if (use_batched_memcpy) {

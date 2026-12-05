@@ -96,7 +96,7 @@ __global__ void csirsRxChEstKernel(float2** inputArray, float2** chEstArray, Csi
             return;
     }
     
-    float2 xcor[2][4][32][4] = {0.0f, 0.0f};
+    float2 xcor[2][4][32][4] = {};
     
     for (int idxKBarLBar = 0; idxKBarLBar < lenKBarLBar; idxKBarLBar++)
     {

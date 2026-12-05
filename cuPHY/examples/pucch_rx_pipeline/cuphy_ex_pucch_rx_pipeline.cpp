@@ -366,7 +366,14 @@ int main(int argc, char* argv[])
 #endif
             if (iterIdx == 0)
             {
-                evalPucchDataset.evalPucchRxPipeline(pucchDynPrm);
+                const int mismatches = evalPucchDataset.evalPucchRxPipeline(pucchDynPrm);
+#if defined(__HIP_PLATFORM_AMD__)
+                if(mismatches != 0)
+                {
+                    throw std::runtime_error("PUCCH reference comparison failed with " +
+                                             std::to_string(mismatches) + " mismatches");
+                }
+#endif
             }
 
             elpasedTimeDurationUs = timePtStopSetup - timePtStartSetup;
@@ -401,6 +408,16 @@ int main(int argc, char* argv[])
             maxElapsedTimesUs[i] = *minmax_pair.second;
 
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        std::printf("PUCCH %s timing over %zu runs: GPU run %.3f us, setup %.3f us, total %.3f us; CPU run %.3f us, setup %.3f us\n",
+                    procModeBmsk == PUCCH_PROC_MODE_FULL_SLOT ? "streams" : "graphs",
+                    m_elapsedTimes[0].size(),
+                    avgElapsedTimesUs[ELAPSED_EVT_RUN],
+                    avgElapsedTimesUs[ELAPSED_EVT_SETUP],
+                    avgElapsedTimesUs[ELAPSED_EVT_RUN] + avgElapsedTimesUs[ELAPSED_EVT_SETUP],
+                    avgElapsedTimesUs[ELAPSED_CPU_RUN],
+                    avgElapsedTimesUs[ELAPSED_CPU_SETUP]);
+#endif
 
         NVLOGC_FMT(NVLOG_PUCCH,"Timing results {}, format: avg (min, max) ",
             procModeBmsk == PUCCH_PROC_MODE_FULL_SLOT ? "in stream mode" : "in graph mode");
@@ -439,6 +456,9 @@ int main(int argc, char* argv[])
     }
     catch(std::exception& e)
     {
+#if defined(__HIP_PLATFORM_AMD__)
+        std::fprintf(stderr, "PUCCH exception: %s\n", e.what());
+#endif
         if(log_thread_id < 0)
         {
             log_thread_id = nvlog_fmtlog_init(nvlog_yaml_file, log_name.c_str(),NULL);
@@ -449,6 +469,9 @@ int main(int argc, char* argv[])
     }
     catch(...)
     {
+#if defined(__HIP_PLATFORM_AMD__)
+        std::fprintf(stderr, "PUCCH unknown exception\n");
+#endif
         if(log_thread_id < 0)
         {
             log_thread_id = nvlog_fmtlog_init(nvlog_yaml_file, log_name.c_str(),NULL);

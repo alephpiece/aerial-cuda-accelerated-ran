@@ -110,9 +110,13 @@ public:
 
 __device__ __forceinline__ unsigned long long __globaltimer()
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    return wall_clock64();
+#else
     unsigned long long globaltimer;
     asm volatile ( "mov.u64 %0, %globaltimer;"   : "=l"( globaltimer ) );
     return globaltimer;
+#endif
 }
 
 __device__ __forceinline__ void save_start_time(uint32_t *d_cta_count, uint64_t *d_start_time)

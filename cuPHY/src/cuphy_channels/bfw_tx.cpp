@@ -229,6 +229,33 @@ BfwTx::~BfwTx()
 
 void BfwTx::updateGraphExec()
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    // DTK 25.04 crashes inside hipGraphExecKernelNodeSetParams when an
+    // instantiated placeholder node is changed from the generic empty kernel
+    // to a BFC kernel.  Setup is outside the timed run path, so rebuild the
+    // small graph from the final launch descriptors instead.  This preserves
+    // graph execution without paying graph construction cost per iteration.
+    CUDA_CHECK_EXCEPTION(cudaGraphExecDestroy(m_graphExec));
+    CUDA_CHECK_EXCEPTION(cudaGraphDestroy(m_graph));
+    CUDA_CHECK_EXCEPTION(cudaGraphCreate(&m_graph, 0));
+
+    std::vector<CUgraphNode> deps{};
+    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_emptyRootNode, m_graph,
+                                            deps.data(), deps.size(),
+                                            &m_emptyNodePrms));
+    deps.emplace_back(m_emptyRootNode);
+    for(int32_t hetCfgIdx = 0; hetCfgIdx < m_bfwCoefCompLaunchCfgs.nCfgs; ++hetCfgIdx)
+    {
+        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(
+            &m_bfwCoefCompNodes[hetCfgIdx], m_graph,
+            deps.data(), deps.size(),
+            &(m_bfwCoefCompLaunchCfgs.cfgs[hetCfgIdx].kernelNodeParamsDriver)));
+    }
+    CUDA_CHECK_EXCEPTION(cudaGraphInstantiate(&m_graphExec, m_graph, nullptr, nullptr, 0));
+    m_prevBfwCoefCompNodesCfgs = m_bfwCoefCompLaunchCfgs.nCfgs;
+    return;
+#endif
+
     for(int32_t hetCfgIdx = 0; hetCfgIdx < m_bfwCoefCompLaunchCfgs.nCfgs; ++hetCfgIdx)
     {
 #if CUDART_VERSION >= 11060

@@ -380,11 +380,16 @@ static __device__ __constant__ int8_t POLAR_REL_SEQ_FORBID_IDXS_BWD[][32] =
 // lane
 __device__ __forceinline__ uint32_t __lanemask_lt()
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    unsigned lane = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) % 32;
+    return (1u << lane) - 1;
+#else
     uint32_t mask;
     // Move 32b special register, lanemask_lt, into result register (stored in output operand "mask")
     asm("mov.u32 %0, %lanemask_lt;"
         : "=r"(mask));
     return mask;
+#endif
 }
 
 // Compute warp level prefix sum - exclusive scan

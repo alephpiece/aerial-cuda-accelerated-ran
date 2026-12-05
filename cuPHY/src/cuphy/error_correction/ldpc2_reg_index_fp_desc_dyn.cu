@@ -18,6 +18,7 @@
 //#define CUPHY_DEBUG 1
 
 #include <assert.h>
+#include <cstdlib>
 #include "ldpc2_desc.cuh"
 #include "ldpc2_c2v.cuh"
 #include "ldpc2_app_address_fp_desc.cuh"
@@ -136,6 +137,178 @@ namespace
                                                   MAX_PARITY_ROWS> sched_t;
     };
 } // namespace
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Keep the original row order, min-sum arithmetic, synchronization and
+// iteration count. Bound the C2V cache to the rows actually supported by
+// this dispatch instead of reserving registers for all 46 BG1 rows.
+// The launch geometry is identical to the generic tensor-interface kernel.
+namespace
+{
+struct bg1_min_sum_update
+{
+    static __device__ __forceinline__ void update_value(word_t& minima, int& index,
+                                                        uint16_t value, int nextIndex)
+    {
+        const uint32_t previous = minima.u32;
+        const float candidate = fabsf(__half2float(__ushort_as_half(value)));
+        const float lo = fabsf(__half2float(__ushort_as_half(uint16_t(previous))));
+        const float hi = fabsf(__half2float(__ushort_as_half(uint16_t(previous >> 16))));
+        // Keep the upstream unordered comparisons and strict tie behavior.
+        // Select complete words instead of conditionally writing half-word
+        // union members, which made gfx936 emit divergent EXEC-mask branches.
+        const bool replaceLo = !(candidate >= lo);
+        const bool replaceHi = !(candidate >= hi);
+        const uint32_t newLo = replaceLo ? uint32_t(value) : (previous & 0xffffu);
+        const uint32_t newHi = replaceLo ? (previous & 0xffffu) :
+                                      (replaceHi ? uint32_t(value) : (previous >> 16));
+        minima.u32 = newLo | (newHi << 16);
+        index = replaceLo ? nextIndex : index;
+    }
+    static __device__ __forceinline__ void update_pair(word_t& minima, int& index,
+                                                       word_t values, int pairIndex)
+    {
+        update_value(minima, index, uint16_t(values.u32), 2 * pairIndex);
+        update_value(minima, index, uint16_t(values.u32 >> 16), 2 * pairIndex + 1);
+    }
+    static __device__ __forceinline__ void update_low(word_t& minima, int& index,
+                                                      word_t values, int pairIndex)
+    {
+        update_value(minima, index, uint16_t(values.u32), 2 * pairIndex);
+    }
+};
+
+template <int LIFTING>
+struct bg1_static_app_locations
+{
+    struct bg_desc_t {};
+    __device__ bg1_static_app_locations(const LDPC_kernel_params&,
+                                        const bg_desc_t&, unsigned int) {}
+    template <int ROW, int INDEX = 0>
+    __device__ __forceinline__ void generate(int (&addr)[row_degree<1, ROW>::value]) const
+    {
+        // Same 3GPP indices and circulant shifts as the dynamic descriptor.
+        // Compile them into immediates so no large graph descriptor needs
+        // to stay live in scalar registers across every row/iteration.
+        constexpr int col = vnode_index<1, ROW, INDEX>::value;
+        constexpr int shift = vnode_shift<1, set_index<LIFTING>::value, ROW, INDEX>::value % LIFTING;
+        const int lane = int(threadIdx.x);
+        addr[INDEX] = 2 * (col * LIFTING + shift + lane -
+                              (lane >= LIFTING - shift ? LIFTING : 0));
+        if constexpr(INDEX + 1 < row_degree<1, ROW>::value) generate<ROW, INDEX + 1>(addr);
+    }
+};
+// A single requested iteration never reads a row's C2V cache a second time.
+// Keep the identical initialized message and row processor, but scope its
+// storage to that row so dead stores do not keep all eight caches live.
+struct bg1_first_iteration_cache
+{
+    using app_t = __half;
+    using C2V_t = cC2V_index<__half, 1, sign_mgr_t, bg1_min_sum_update,
+                            app_loader, app_writer>;
+    __device__ bg1_first_iteration_cache(const LDPC_kernel_params&) {}
+    __device__ void init() {}
+    template <unsigned int ROW, int WORDS, int DEGREE>
+    __device__ __forceinline__ void process_row(const LDPC_kernel_params& p,
+                 word_t (&app)[WORDS], int (&addr)[DEGREE], int smem_offset)
+    {
+        c2v_storage_t state;
+        state.init();
+        C2V_t processor;
+        processor.template process_row<ROW, LDPC_kernel_params, c2v_storage_t>(
+            p, app, addr, state, smem_offset);
+    }
+};
+
+template <class Locations = app_loc_t<1>, bool FIRST_ITERATION_ONLY = false>
+struct bg1_eight_row_config
+{
+    using kernel_params_t = ldpc2::LDPC_kernel_params;
+    using C2V_t = cC2V_index<__half, 1, sign_mgr_t, bg1_min_sum_update,
+                            app_loader, app_writer>;
+    using cache_t = std::conditional_t<FIRST_ITERATION_ONLY, bg1_first_iteration_cache,
+                        c2v_cache_register<1, 8, C2V_t, c2v_storage_t, kernel_params_t>>;
+    using llr_loader_t = llr_loader_variable_batch_convert<float, 4, llr_op_clamp>;
+    using app_buf_t = typename llr_loader_t::app_buf_t;
+    using bg_desc_t = typename Locations::bg_desc_t;
+    using base_t = ldpc_schedule_dynamic_desc_base<1, Locations, cache_t,
+                        kernel_params_t, bg_desc_t, 4, 8>;
+    struct schedule_t : base_t
+    {
+        __device__ schedule_t(const kernel_params_t& p,
+                              const bg_desc_t& bg,
+                              int offset, unsigned int lane) : base_t(p, bg, offset, lane) {}
+        template <int ROW = 0>
+        __device__ __forceinline__ void do_rows()
+        {
+            this->template process_row<ROW>();
+            if(this->template iter_sync_check_done<ROW>()) return;
+            if constexpr(ROW + 1 < 8) do_rows<ROW + 1>();
+        }
+        __device__ __forceinline__ void do_iteration() { do_rows(); }
+    };
+};
+}
+
+extern "C"
+__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
+void ldpc2_BG1_reg_index_fp_desc_dyn_fp32_rows8(LDPC_kernel_params params,
+                                               app_loc_t<1>::bg_desc_t bgdesc)
+{
+    extern __shared__ char smem[];
+    using cfg = bg1_eight_row_config<>;
+    cfg::llr_loader_t::load_sync(smem, params, blockIdx.x);
+    cfg::schedule_t sched(params, bgdesc,
+                          static_cast<int>(__cvta_generic_to_shared(smem)), threadIdx.x);
+    for(int iter = 0; iter < params.max_iterations; ++iter) sched.do_iteration();
+    ldpc_dec_output_variable_loop(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+    if(params.soft_out != nullptr)
+        ldpc_dec_soft_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+}
+
+extern "C"
+__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
+void ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8(LDPC_kernel_params params)
+{
+    extern __shared__ char smem[];
+    using cfg = bg1_eight_row_config<bg1_static_app_locations<384>>;
+    // Dispatch below checks these exact values. Specialize constants only;
+    // clamp, normalization, inputs and requested iteration count are retained.
+    params.Z = 384;
+    params.z2 = 768; params.z4 = 1536; params.z8 = 3072; params.z16 = 6144;
+    params.num_parity_nodes = 8;
+    params.num_var_nodes = 30;
+    cfg::llr_loader_t::load_sync(smem, params, blockIdx.x);
+    const cfg::bg_desc_t bg{};
+    cfg::schedule_t sched(params, bg,
+                          static_cast<int>(__cvta_generic_to_shared(smem)), threadIdx.x);
+    for(int iter = 0; iter < params.max_iterations; ++iter) sched.do_iteration();
+    ldpc_dec_output_variable_loop(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+    if(params.soft_out != nullptr)
+        ldpc_dec_soft_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+}
+
+extern "C"
+__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
+void ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8_iter1(LDPC_kernel_params params)
+{
+    extern __shared__ char smem[];
+    using cfg = bg1_eight_row_config<bg1_static_app_locations<384>, true>;
+    params.Z = 384;
+    params.z2 = 768; params.z4 = 1536; params.z8 = 3072; params.z16 = 6144;
+    params.num_parity_nodes = 8;
+    params.num_var_nodes = 30;
+    cfg::llr_loader_t::load_sync(smem, params, blockIdx.x);
+    const cfg::bg_desc_t bg{};
+    cfg::schedule_t sched(params, bg,
+                          static_cast<int>(__cvta_generic_to_shared(smem)), threadIdx.x);
+    sched.do_iteration(); // Exactly the one iteration requested by the caller.
+    ldpc_dec_output_variable_loop(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+    if(params.soft_out != nullptr)
+        ldpc_dec_soft_output(params, reinterpret_cast<const cfg::app_buf_t*>(smem));
+}
+
+#endif
 
 
 ////////////////////////////////////////////////////////////////////////
@@ -580,7 +753,20 @@ cuphyStatus_t reg_index_fp_desc_dyn::decode(ldpc::decoder&                     d
                 
                 //------------------------------------------------------------------
                 // Launch the kernel
-                ldpc2_BG1_reg_index_fp_desc_dyn_fp32<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
+#if defined(__HIP_PLATFORM_AMD__)
+                // Diagnostic fallback retains the previous kernel for exact
+                // output comparisons. It is read once, outside warmed timings.
+                static const bool forceGeneric = std::getenv("CUPHY_HIP_LDPC_GENERIC") != nullptr;
+                if(params.Z == 384 && params.num_parity_nodes == 8 &&
+                   params.max_iterations == 1 && !forceGeneric)
+                    ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8_iter1<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params);
+                else if(params.Z == 384 && params.num_parity_nodes == 8 && !forceGeneric)
+                    ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params);
+                else if(params.num_parity_nodes <= 8 && !forceGeneric)
+                    ldpc2_BG1_reg_index_fp_desc_dyn_fp32_rows8<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
+                else
+#endif
+                    ldpc2_BG1_reg_index_fp_desc_dyn_fp32<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
                 s = CUPHY_STATUS_SUCCESS;
             }
             break;
@@ -824,7 +1010,7 @@ cuphyStatus_t reg_index_fp_desc_dyn::get_launch_config(const ldpc::decoder&     
 
     //------------------------------------------------------------------
     // Set up launch geometry and the kernel function (driver)
-    #if CUDART_VERSION >= 11000
+    #if CUDART_VERSION >= 11000 || defined(__HIP_PLATFORM_AMD__)
     launchConfig.kernel_node_params_driver.blockDimX = Z;
     launchConfig.kernel_node_params_driver.blockDimY = 1;
     launchConfig.kernel_node_params_driver.blockDimZ = 1;

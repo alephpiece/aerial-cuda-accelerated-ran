@@ -379,6 +379,7 @@ void PuschRxTest::runTest(uint32_t instIdx, uint32_t transmission, uint32_t iter
 
 void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYamlInput, const cuphy::cudaGreenContext& puschGreenCtx)
 {
+    const char* stage = "worker startup";
     try
     {
         int gpuId = m_gpuIds[instIdx];
@@ -492,6 +493,7 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
         // Load datasets from h5 file
         cuphy::stream& cuphyStrm = m_cuphyStrms[instIdx];
         cudaStream_t cuStrm = cuphyStrm.handle();
+        stage = "load static dataset";
         StaticApiDataset staticApiDataset(m_inputFileNameVec[0], cuStrm, m_outputFileNameVec[instIdx], m_descramblingOn, 0, true, nullptr, m_ldpcLaunchMode);
         staticApiDataset.puschStatPrms.nMaxLdpcHetConfigs = m_nMaxLdpcHetConfigs;
         staticApiDataset.puschStatPrms.nMaxTbPerNode = m_nMaxTbPerNode;
@@ -513,6 +515,7 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
         // Create PuschRx pipeline
 
         staticApiDataset.puschStatPrms.enableDebugEqOutput = (m_debugEqualizer) ? 1 : 0;
+        stage = "construct PUSCH pipeline";
         cuphy::pusch_rx puschRxPipe(staticApiDataset.puschStatPrms, cuStrm);
 
         //------------------------------------------------------------------
@@ -544,6 +547,7 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
 
                 //-------------------------------------------------------------------
                 // Setup datasets
+                stage = "load dynamic dataset";
                 DynApiDataset dynApiDataset(m_inputFileNameVec[slotIdx], cuStrm, m_procModeBmsk, true, m_fp16Mode, 0, m_drmDebug);
                 EvalDataset   evalDataset(m_inputFileNameVec[slotIdx], cuStrm, 0, m_drmDebug);
 
@@ -570,6 +574,7 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
                     
                 // Dummy call to setup pipeline - phase 1 to pre-allocate HARQ buffer
                 dynApiDataset.puschDynPrm.setupPhase = PUSCH_SETUP_PHASE_1;
+                stage = "PUSCH setup phase 1";
                 cuphyStatus_t s = puschRxPipe.setup(dynApiDataset.puschDynPrm, nullptr);
                 if(CUPHY_STATUS_SUCCESS != s)
                 {
@@ -580,6 +585,7 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
                         printf("Cell # 0 :          Metric - TB CRC Error      :(MismatchedCRC TBs 0, Total TBs 1)\n");
                         return;
                     }
+                    throw cuphy::cuphy_fn_exception(s, "PUSCH setup phase 1");
                 }
 
                 // Allocate HARQ buffers based on the calculated requirements from setupPhase 1
@@ -665,23 +671,29 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
                     }
 
                     //------------------------------------------------------------------
+                    stage = "PUSCH setup/run";
                     runTest(instIdx, transmissions, i, puschRxPipe, staticApiDataset, dynApiDataset);
                 }
 
                 //---------------------------------------------------------------------------
                 // Display timing and TB/CB/UCI Bler
+                stage = "PUSCH result metrics";
                 DisplayTiming(instIdx, slotIdx, evalDataset.nBytesVec[0], m_debug);
+
+                // Write intermediate tensors before BLER validation so a failed
+                // decode still leaves the channel-estimation/equalizer/LLR probes
+                // available for diagnosis.
+                stage = "PUSCH debug output";
+                puschRxPipe.writeDbgSynch(cuStrm);
+                cuphyStrm.synchronize();
+
                 DisplayBler(evalDataset, dynApiDataset, instIdx, m_debug, m_drmDebug);
                 evalDataset.computeNumUciCbErrors(dynApiDataset, true);
                 //  evalDataset.reportPuschCrcErrors(dynApiDataset.puschDynPrm);
 
-                //----------------------------------------------------------------------------
-                //  Copy receiver and debug output from GPU to CPU. Print parameters.
-                puschRxPipe.writeDbgSynch(cuStrm);
-                cuphyStrm.synchronize();
-
                 //---------------------------------------------------------------------------
                 // Verify internal pipeline probes
+                stage = "PUSCH reference comparison";
                 evalDataset.evalPuschRx(m_outputFileNameVec[instIdx], staticApiDataset, dynApiDataset, cuStrm);
 
                 if(m_useCuCtxs) CU_CHECK(cuCtxSynchronize());
@@ -694,11 +706,13 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
     }
     catch(std::exception& e)
     {
+        fprintf(stderr, "PUSCH pipeline exception during %s: %s\n", stage, e.what());
         NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "EXCEPTION: {}", e.what());
         exit(1);
     }
     catch(...)
     {
+        fprintf(stderr, "PUSCH pipeline unknown exception\n");
         NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "UNKNOWN EXCEPTION");
         exit(1);
     }
@@ -884,6 +898,31 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t nBy
                minElapsedEvtTimeUsSetup[PUSCH_SETUP_PHASE_2],
                maxElapsedEvtTimeUsSetup[PUSCH_SETUP_PHASE_2],
                avgTotalElapsedEvtTimeUs);
+
+        // HIP performs lazy module and graph initialization during the first
+        // slot.  Keep the all-runs statistics above for diagnostics, and also
+        // report deployment-relevant steady-state timing without that cold
+        // iteration.
+        if(m_nIterations > 1)
+        {
+            float warmAccumRunP2 = 0.0f;
+            float warmMinRunP2   = std::numeric_limits<float>::max();
+            float warmMaxRunP2   = std::numeric_limits<float>::min();
+            for(uint32_t iterIdx = 1; iterIdx < m_nIterations; ++iterIdx)
+            {
+                updateAccumMinMaxVals(instElapsedEvtTimeUsRun[iterIdx][PUSCH_RUN_FULL_SLOT_PROC],
+                                      warmAccumRunP2,
+                                      warmMaxRunP2,
+                                      warmMinRunP2);
+            }
+            printf("%s Pipeline[%02d]: Metric - GPU Steady Time usec (CUDA events, first run excluded, over %04d runs): Run-P2 %07.4f (%07.4f, %07.4f)\n",
+                   m_name.c_str(),
+                   instIdx,
+                   m_nIterations - 1,
+                   warmAccumRunP2 / (m_nIterations - 1),
+                   warmMinRunP2,
+                   warmMaxRunP2);
+        }
     
         printf("%s Pipeline[%02d]: Metric - CPU Time usec (using wall clock w/ %u ms delay kernel, over %04d runs): Run-P1 %07.4f (%07.4f, %07.4f) Run-P2 %07.4f (%07.4f, %07.4f) Run-P3 %07.4f (%07.4f, %07.4f) Setup-P1 %07.4f (%07.4f, %07.4f) Setup-P2 %07.4f (%07.4f, %07.4f) Total %07.4f\n",
                m_name.c_str(),
@@ -1084,6 +1123,3 @@ void DisplayBler(EvalDataset& evalDataset, DynApiDataset const& dynApiDataset, u
         }
     }
 }
-
-
-

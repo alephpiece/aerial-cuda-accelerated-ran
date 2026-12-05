@@ -117,8 +117,13 @@ static CUDA_BOTH_INLINE cuComplex cuCma(cuComplex x, cuComplex y, cuComplex a) {
 
 /// Complex multiplication
 static CUDA_BOTH_INLINE cuComplex cuCmul(cuComplex x, cuComplex y) { return cuCmulf(x, y); }
+static CUDA_BOTH_INLINE cuComplex cuphyComplexAdd(cuComplex x, cuComplex y) { return cuCaddf(x, y); }
+static CUDA_BOTH_INLINE cuComplex cuphyComplexSub(cuComplex x, cuComplex y) { return cuCsubf(x, y); }
+static CUDA_BOTH_INLINE cuDoubleComplex cuphyComplexAdd(cuDoubleComplex x, cuDoubleComplex y) { return cuCadd(x, y); }
+static CUDA_BOTH_INLINE cuDoubleComplex cuphyComplexSub(cuDoubleComplex x, cuDoubleComplex y) { return cuCsub(x, y); }
 
 // Operators for cuComplex
+#if !defined(__HIP_PLATFORM_AMD__)
 static CUDA_BOTH_INLINE cuComplex operator*(cuComplex x, float y)     { return make_cuComplex(cuCrealf(x) * y, cuCimagf(x) * y); }
 static CUDA_BOTH_INLINE cuComplex operator*(float x, cuComplex y)     { return make_cuComplex(cuCrealf(y) * x, cuCimagf(y) * x); }
 static CUDA_BOTH_INLINE cuComplex operator+(cuComplex x, cuComplex y) { return cuCaddf(x, y); }
@@ -127,6 +132,7 @@ static CUDA_BOTH_INLINE cuComplex operator-(cuComplex x, cuComplex y) { return c
 static CUDA_BOTH_INLINE cuComplex& operator+=(cuComplex& x, float y)     { x = make_cuComplex(cuCrealf(x) + y, cuCimagf(x)); return x; }
 static CUDA_BOTH_INLINE cuComplex& operator*=(cuComplex& x, float y)     { x = make_cuComplex(cuCrealf(x) * y, cuCimagf(x) * y); return x; }
 static CUDA_BOTH_INLINE cuComplex& operator+=(cuComplex& x, cuComplex y) { x = cuCaddf(x, y); return x; }
+#endif
 
 //=============================================================================
 // Complex Number Operations - __half2 (half-precision complex)
@@ -147,6 +153,8 @@ static CUDA_INLINE __half2 cuCma(__half2 x, __half2 y, __half2 a) { return __hcm
 
 /// Half-precision complex multiplication
 static CUDA_INLINE __half2 cuCmul(__half2 x, __half2 y) { return __hcmadd(x, y, __float2half2_rn(0.f)); }
+static CUDA_INLINE __half2 cuphyComplexAdd(__half2 x, __half2 y) { return __hadd2(x, y); }
+static CUDA_INLINE __half2 cuphyComplexSub(__half2 x, __half2 y) { return __hsub2(x, y); }
 
 // Operators for __half2 (element-wise)
 static CUDA_INLINE __half2 operator*(__half2 x, __half y)  { return __hmul2(x, make_half2(y, y)); }

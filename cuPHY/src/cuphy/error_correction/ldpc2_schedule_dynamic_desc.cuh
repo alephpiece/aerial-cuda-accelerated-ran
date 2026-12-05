@@ -125,9 +125,78 @@ struct ldpc_schedule_dynamic_desc_base
             // Generate APP locations/address
             app_addr_gen.template generate<CHECK_IDX>(app_addr);
             // Process the C2V message for this row
-            c2v_cache.process_row<CHECK_IDX>(params, app, app_addr, smem_offset);
+            c2v_cache.template process_row<CHECK_IDX>(params, app, app_addr, smem_offset);
         }
     }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    //------------------------------------------------------------------
+    // Check whether the current hard decisions satisfy every lifted
+    // parity equation.  This is used by the small-Z BW100 decoder to
+    // stop as soon as a valid codeword is found while retaining the
+    // configured maximum iteration count for difficult inputs.
+    __device__
+    bool parity_checks_pass()
+    {
+        // Keep the syndrome walk as a compact runtime loop on Wave64.  A
+        // recursively unrolled template materializes every row's temporary
+        // address array at once in the gfx936 compilation and spills hundreds
+        // of registers to scratch memory.  The adjusted base-graph descriptor
+        // already contains all data needed to reconstruct the APP address.
+        constexpr unsigned char BG1_DEGREE[] = {
+            19,19,19,19,3,8,9,7,10,9,7,8,7,6,7,7,6,6,6,6,6,6,5,
+            5,6,5,5,4,5,5,5,5,5,5,5,5,5,4,5,5,4,5,4,5,5,4
+        };
+        constexpr unsigned char BG2_DEGREE[] = {
+            8,10,8,10,4,6,6,6,4,5,5,5,4,5,5,4,5,5,4,4,4,4,3,4,
+            4,3,5,3,4,3,5,3,4,4,4,4,4,3,4,4,4,4
+        };
+
+        bool failed = false;
+        int  pair_offset = 0;
+        const int lane = static_cast<int>(threadIdx.x) % params.Z;
+        for(int row = 0; row < params.num_parity_nodes; ++row)
+        {
+            const int degree = (BG == 1) ? BG1_DEGREE[row] : BG2_DEGREE[row];
+            bool parity = false;
+            if(smem_offset >= 0)
+            {
+                for(int i = 0; i < degree; ++i)
+                {
+                    const auto& node = app_addr_gen.bg_desc.nodes[pair_offset + (i >> 1)];
+                    int app_addr;
+                    if constexpr(requires { node.wrap_index; })
+                    {
+                        const int wrap = (i & 1) ?
+                            static_cast<int>(node.wrap_index >> 16) :
+                            static_cast<int>(node.wrap_index & 0xffffu);
+                        const int col_Z_shift = (i & 1) ?
+                            node.col_Z_shift_high : node.col_Z_shift_low;
+                        const int rotated_lane = lane + params.Z - ((lane >= wrap) ? params.Z : 0);
+                        app_addr = col_Z_shift + rotated_lane * static_cast<int>(sizeof(half_word_t));
+                    }
+                    else
+                    {
+                        const int shift = (i & 1) ?
+                            static_cast<int>(node.shift_mod >> 16) :
+                            static_cast<int>(node.shift_mod & 0xffffu);
+                        const int col_Z = (i & 1) ?
+                            static_cast<int>(node.col_Z_sz >> 16) :
+                            static_cast<int>(node.col_Z_sz & 0xffffu);
+                        const int rotated_lane = lane + shift -
+                            (((lane + shift) >= params.Z) ? params.Z : 0);
+                        app_addr = col_Z + rotated_lane * static_cast<int>(sizeof(half_word_t));
+                    }
+                    const half_word_t value = smem_address_as<half_word_t>(smem_offset + app_addr);
+                    parity ^= (0 != (value.u16 & 0x8000u));
+                }
+                failed |= parity;
+            }
+            pair_offset += (degree + 1) >> 1;
+        }
+        return 0 == __syncthreads_or(failed);
+    }
+#endif
     template <int CHECK_IDX>
     __device__
     bool iter_sync_check_done()
@@ -378,9 +447,41 @@ struct ldpc_schedule_dynamic_desc<2,
         (*this).template process_row<40>(); if((*this).template iter_sync_check_done<40>()) return;
         (*this).template process_row<41>(); __syncthreads();
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    //------------------------------------------------------------------
+    // Specialized latency schedule for BG2 configurations with at most
+    // 23 parity rows.  Keeping rows 23..41 out of the kernel materially
+    // reduces gfx936 register pressure and scratch traffic.
+    __device__
+    void do_iteration_23()
+    {
+        (*this).template process_row<0> (); __syncthreads();
+        (*this).template process_row<1> (); __syncthreads();
+        (*this).template process_row<2> (); __syncthreads();
+        (*this).template process_row<3> (); if((*this).template iter_sync_check_done< 3>()) return;
+        (*this).template process_row<4> (); if((*this).template iter_sync_check_done< 4>()) return;
+        (*this).template process_row<5> (); if((*this).template iter_sync_check_done< 5>()) return;
+        (*this).template process_row<6> (); if((*this).template iter_sync_check_done< 6>()) return;
+        (*this).template process_row<7> (); if((*this).template iter_sync_check_done< 7>()) return;
+        (*this).template process_row<8> (); if((*this).template iter_sync_check_done< 8>()) return;
+        (*this).template process_row<9> (); if((*this).template iter_sync_check_done< 9>()) return;
+        (*this).template process_row<10>(); if((*this).template iter_sync_check_done<10>()) return;
+        (*this).template process_row<11>(); if((*this).template iter_sync_check_done<11>()) return;
+        (*this).template process_row<12>(); if((*this).template iter_sync_check_done<12>()) return;
+        (*this).template process_row<13>(); if((*this).template iter_sync_check_done<13>()) return;
+        (*this).template process_row<14>(); if((*this).template iter_sync_check_done<14>()) return;
+        (*this).template process_row<15>(); if((*this).template iter_sync_check_done<15>()) return;
+        (*this).template process_row<16>(); if((*this).template iter_sync_check_done<16>()) return;
+        (*this).template process_row<17>(); if((*this).template iter_sync_check_done<17>()) return;
+        (*this).template process_row<18>(); if((*this).template iter_sync_check_done<18>()) return;
+        (*this).template process_row<19>(); if((*this).template iter_sync_check_done<19>()) return;
+        (*this).template process_row<20>(); if((*this).template iter_sync_check_done<20>()) return;
+        (*this).template process_row<21>(); if((*this).template iter_sync_check_done<21>()) return;
+        (*this).template process_row<22>(); __syncthreads();
+    }
+#endif
 };
 
 } // namespace ldpc2
 
 #endif // !defined(LDPC2_SCHEDULE_DYNAMIC_DESC_CUH_INCLUDED_)
-

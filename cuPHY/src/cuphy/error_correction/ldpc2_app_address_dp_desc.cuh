@@ -225,6 +225,11 @@ struct app_loc_address_dp_desc
             //   dp2a.hi: output = (RB.a * RA.high) + (RB.b * RA.low)
             //   dp2a.lo: output = (RB.c * RA.high) + (RB.d * RA.low)
             
+#if defined(__HIP_PLATFORM_AMD__)
+            // PTX dp2a adds Z*sizeof(T) when this lane has not wrapped.
+            app_addr[i*2] = ADDR_0 + ((R1.u32 & 0xffffu) ?
+                -static_cast<int>(negZsz.i16x2.x) : 0);
+#else
             LDPC2_ASM("\t"
                       "{\n\t\t"
                       "dp2a.lo.s32.s32 %0, %1, %2, %3;\n\t"
@@ -233,10 +238,15 @@ struct app_loc_address_dp_desc
                       : "r"(negZsz.i32),
                         "r"(R1.i32),
                         "r"(ADDR_0));
+#endif
 
 
             if(((i * 2) + 1) < ROW_DEGREE)
             {
+#if defined(__HIP_PLATFORM_AMD__)
+                app_addr[i*2 + 1] = ADDR_1 + ((R1.u32 & 0xffff0000u) ?
+                    -static_cast<int>(negZsz.i16x2.x) : 0);
+#else
                 LDPC2_ASM("\t"
                           "{\n\t\t"
                           "dp2a.hi.s32.s32 %0, %1, %2, %3;\n\t"
@@ -245,6 +255,7 @@ struct app_loc_address_dp_desc
                           : "r"(negZsz.i32),
                             "r"(R1.i32),
                             "r"(ADDR_1));
+#endif
             }
         }
     }

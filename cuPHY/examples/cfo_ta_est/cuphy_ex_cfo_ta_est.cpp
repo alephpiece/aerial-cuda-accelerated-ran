@@ -50,6 +50,7 @@ void usage()
 int main(int argc, char* argv[])
 {
     int returnValue = 0;
+    const char* stage = "startup";
     cuphyNvlogFmtHelper nvlog_fmt("cfo_ta_est.log");
     try
     {
@@ -167,6 +168,7 @@ int main(int argc, char* argv[])
         uint64_t procModeBmsk = 0;
         bool     cpuCopyOn    = false;
 
+        stage = "load test-vector datasets";
         StaticApiDataset staticApiDataset(inputFilenameVec, cuStrmMain.handle(), outputFilename);
         DynApiDataset    dynApiDataset(inputFilenameVec, cuStrmMain.handle(), procModeBmsk, cpuCopyOn, fp16Mode);
         EvalDataset      evalDataset(inputFilenameVec, cuStrmMain.handle());
@@ -185,6 +187,7 @@ int main(int argc, char* argv[])
         //------------------------------------------------------------------
         // Derive API parameters
 
+        stage = "construct PUSCH receiver";
         PuschRx puschRx(&staticApiDataset.puschStatPrms, cuStrmMain.handle());
 
         uint8_t enableRssiMeasurement = 0;
@@ -192,6 +195,11 @@ int main(int argc, char* argv[])
         uint8_t maxDmrsMaxLen = 1;
         uint32_t maxNPrbAlloc = getMaxNPrbAlloc(&staticApiDataset.puschStatPrms);
         puschRx.expandFrontEndParameters(&dynApiDataset.puschDynPrm, &staticApiDataset.puschStatPrms, drvdUeGrpPrmsCpuBuffer.addr(), subSlotProcessingFrontLoadedDmrsEnabled, maxDmrsMaxLen, enableRssiMeasurement, maxNPrbAlloc);
+        fprintf(stderr, "CFO/TA configuration: nUeGrps=%u nUes=%u dmrsAddlnPos=%u enableCfo=%u enableTa=%u\n",
+                nUeGrps, nUes,
+                nUeGrps ? drvdUeGrpPrmsCpuBuffer[0].dmrsAddlnPos : 0,
+                staticApiDataset.puschStatPrms.enableCfoCorrection,
+                staticApiDataset.puschStatPrms.enableToEstimation);
 
         //------------------------------------------------------------------
         // Allocate CfoTaEst output tensor arrays in device memory
@@ -296,6 +304,7 @@ int main(int argc, char* argv[])
                                                   // False: static descriptors populated in CPU. Caller needs to copy.
         cuphyPuschRxCfoTaEstHndl_t puschRxCfoTaEstHndl;
 
+        stage = "create CFO/TA estimator";
         cuphyStatus_t statusCreate = cuphyCreatePuschRxCfoTaEst(&puschRxCfoTaEstHndl,
                                                                 static_cast<uint8_t>(enableCpuToGpuDescrAsyncCpy),
                                                                 static_cast<void*>(statDescrBufCpu.addr()),
@@ -318,11 +327,25 @@ int main(int argc, char* argv[])
         cfoEstLaunchCfgs.nCfgs = CUPHY_PUSCH_RX_CFO_EST_N_MAX_HET_CFGS;
         uint32_t nMaxPrb       = MAX_N_PRBS_SUPPORTED; //??
 
+        // The estimator updates two running CFO-compensation values per UE.
+        // The public setup API requires the pointer table even in this
+        // component-only example (the original CUDA example passed nullptr).
+        cuphy::buffer<float*, cuphy::pinned_alloc> foCompensationBufferPtrs(nUes);
+        std::vector<cuphy::buffer<float, cuphy::device_alloc>> foCompensationBuffers(nUes);
+        for(uint32_t ueIdx = 0; ueIdx < nUes; ++ueIdx)
+        {
+            foCompensationBuffers[ueIdx] = cuphy::buffer<float, cuphy::device_alloc>(2);
+            CUDA_CHECK(cudaMemsetAsync(foCompensationBuffers[ueIdx].addr(), 0,
+                                       2 * sizeof(float), cuStrmMain.handle()));
+            foCompensationBufferPtrs[ueIdx] = foCompensationBuffers[ueIdx].addr();
+        }
+
         // setup function populates dynamic descriptor and launch config
+        stage = "setup CFO/TA estimator";
         cuphyStatus_t cfoEstSetupStatus = cuphySetupPuschRxCfoTaEst(puschRxCfoTaEstHndl,
                                                                     drvdUeGrpPrmsCpuBuffer.addr(),
                                                                     drvdUeGrpPrmsGpuBuffer.addr(),
-                                                                    0, // pFoCompensationBuffers
+                                                                    foCompensationBufferPtrs.addr(),
                                                                     nUeGrps,
                                                                     nMaxPrb,
                                                                     0,
@@ -351,6 +374,7 @@ int main(int argc, char* argv[])
 
         // launch kernel using the CUDA driver API
         const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = cfoEstLaunchCfgs.cfgs[0].kernelNodeParamsDriver;
+        stage = "launch CFO/TA kernel";
         CUresult                       cfoEstRunStatus        = cuLaunchKernel(kernelNodeParamsDriver.func,
                                                   kernelNodeParamsDriver.gridDimX,
                                                   kernelNodeParamsDriver.gridDimY,
@@ -388,16 +412,19 @@ int main(int argc, char* argv[])
 
         //------------------------------------------------------------------
         // compare results against reference values
+        stage = "compare CFO/TA output";
         evalDataset.evalCfoTaEst(tCfoEstArray, tTaEstArray, cuStrmMain.handle());
 
     }
     catch(std::exception& e)
     {
+        fprintf(stderr, "CFO/TA exception during %s: %s\n", stage, e.what());
         NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "EXCEPTION: {}", e.what());
         returnValue = 1;
     }
     catch(...)
     {
+        fprintf(stderr, "CFO/TA unknown exception\n");
         NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "UNKNOWN EXCEPTION");
         returnValue = 2;
     }
