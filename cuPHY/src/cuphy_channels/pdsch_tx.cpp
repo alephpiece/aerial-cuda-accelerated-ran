@@ -18,6 +18,8 @@
 #include "pdsch_tx.hpp"
 #include "utils.cuh"
 #include "cuphy_internal.h"
+#include "crc_encode.hpp"
+#include <cstdlib>
 
 #if defined(__HIP_PLATFORM_AMD__)
 #include <cstring>
@@ -47,6 +49,12 @@
 
 
 using namespace cuphy;
+
+static bool directCrcTrialEnabled()
+{
+    static const bool enabled = std::getenv("CUPHY_PDSCH_RAW_CRC") != nullptr;
+    return enabled;
+}
 
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
 {
@@ -1762,17 +1770,26 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
     {
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Invalid argument(s) for cuphySetupCrcEncode");
     }
+    else if (directCrcTrialEnabled() && REVERT_TO_ASYNC_COPIES == 1 && !pdsch_data_in_is_gpu_buffer &&
+             num_cells == 1 && num_TBs == 1 && !read_TB_CRC && kernel_params[0].testModel == 0 &&
+             kernel_params[0].tbStartOffset % sizeof(uint32_t) == 0)
+    {
+        auto& crc = *static_cast<crcEncodeDescr_t*>(m_crc_encode_launch_cfg->m_desc);
+        crc.d_inputTransportBlocks = reinterpret_cast<const uint32_t*>(
+            d_prepare_crc_input_buffer.get() + kernel_params[0].tbStartOffset);
+        crc.rawInput = true;
+    }
     return status;
 }
 
 
 void PdschTx::runCRCMultipleCells(cudaStream_t cuda_strm, bool ref_check)
 {
-    // Run prepare-crc kernel
-    CUresult status_prepare = launch_kernel(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams, cuda_strm);
-    if(status_prepare != CUDA_SUCCESS)
+    if (!static_cast<const crcEncodeDescr_t*>(m_crc_encode_launch_cfg->m_desc)->rawInput)
     {
-       throw std::runtime_error("Prepare CRC Encode error(s)");
+        CUresult status_prepare = launch_kernel(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams, cuda_strm);
+        if (status_prepare != CUDA_SUCCESS)
+            throw std::runtime_error("Prepare CRC Encode error(s)");
     }
 
     // CRC has 2 kernels: one for per-TB CRC computation and one for per-CB CRC computation
@@ -3214,7 +3231,7 @@ std::unique_ptr<PdschTx::CompactGraph> PdschTx::createCompactGraph(bool include_
     // Seed the fixed chain with the same argument layouts as the general graph.
     // Setup replaces every active node before the graph can be launched.
     const std::array placeholders{
-        &m_emptyNodeParamsDriver,
+        directCrcTrialEnabled() ? nullptr : &m_emptyNodeParamsDriver,
         include_tb_crc ? &m_emptyNodeParamsDriver_48B : nullptr,
         &m_emptyNodeParamsDriver_48B,
         &m_emptyNodeParamsDriver_32B,
@@ -3247,6 +3264,7 @@ CUgraphExec PdschTx::updateCompactGraph()
     const auto& group = *dynamic_params->pCellGrpDynPrm;
     // Use the general graph for the first Setup/Run so a later fallback can reuse it.
     if (!m_compact_graphs_enabled || !m_general_graph_launched ||
+        (directCrcTrialEnabled() && !static_cast<const crcEncodeDescr_t*>(m_crc_encode_launch_cfg->m_desc)->rawInput) ||
         num_cells != 1 || num_TBs != 1 || total_LDPC_kernel_configs != 1 ||
         kernel_params[0].testModel != 0 || group.nCsiRsPrms != 0 || group.nPrecodingMatrices != 0 ||
         (dynamic_params->procModeBmsk & PDSCH_PROC_MODE_SETUP_ONCE_FALLBACK) != 0)

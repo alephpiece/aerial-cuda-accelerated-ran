@@ -20,6 +20,9 @@
 #include "ldpc.hpp"
 #include "ldpc_load_store.cuh"
 #include <cooperative_groups.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace cg = cooperative_groups;
 
@@ -264,8 +267,49 @@ inline __device__ void block_multiply_in_bit(const int       BG,
 }
 
 ////////////////////////////////////////////////////////////////////////
+// Large lifting sizes use one subgroup per a few row edges. Reduce partial
+// words within the native wave before publishing the row to shared memory.
+template<uint32_t Z>
+__device__ void multiply_info_parallel_edges(int bg, uint32_t kb, const uint32_t* input,
+                                               uint32_t* output, uint32_t rows)
+{
+    constexpr unsigned word_count = Z / 32;
+    constexpr unsigned word_group = Z > 256 ? 16 : 8;
+    const unsigned wave_size = warpSize;
+    const unsigned groups = wave_size / word_group;
+    const unsigned lane = threadIdx.x % wave_size;
+    const unsigned word = lane % word_group;
+    const unsigned edge_group = lane / word_group;
+
+    for (unsigned row = threadIdx.x / wave_size; row < rows; row += blockDim.x / wave_size)
+    {
+        uint32_t partial = 0;
+        if (word < word_count)
+        {
+            bg_CN_row_shift_info_t shifts(row, Z, bg);
+            for (unsigned i = edge_group; i < shifts.row_degree; i += groups)
+            {
+                const unsigned col = shifts.column_values[i];
+                if (col < kb)
+                    partial ^= rotated_bits<uint32_t, Z>(shifts.shift_values[i], word, col * word_count, input);
+            }
+        }
+        for (unsigned mask = word_group; mask < wave_size; mask *= 2)
+        {
+#if defined(__HIP_PLATFORM_AMD__)
+            partial ^= __shfl_xor(partial, mask, wave_size);
+#else
+            partial ^= __shfl_xor_sync(0xffffffffu, partial, mask, wave_size);
+#endif
+        }
+        if (lane < word_count)
+            output[row * word_count + word] = partial;
+    }
+    __syncthreads();
+}
+
 // ldpc_encode_in_bit_kernel()
-template <typename DType, uint32_t Z>
+template <typename DType, uint32_t Z, bool ParallelEdges = false>
 __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDescr_t desc)
 {
     if (blockIdx.y >= desc.num_TBs) return;
@@ -304,13 +348,10 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
                                                  block);
 #endif
 
-        block_multiply_in_bit<DType, 0, false, Z>(BG,
-                                                  0,
-                                                  Kb,
-                                                  info_vec,
-                                                  d_or_m,
-                                                  block,
-                                                  num_rows);
+        if constexpr (ParallelEdges)
+            multiply_info_parallel_edges<Z>(BG, Kb, info_vec, d_or_m, num_rows);
+        else
+            block_multiply_in_bit<DType, 0, false, Z>(BG, 0, Kb, info_vec, d_or_m, block, num_rows);
 
         // Step 3. solve equations for main parity bits
         // Note that max value for Z is CUPHY_LDPC_MAX_LIFTING_SIZE=384 and so
@@ -433,6 +474,17 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
 
 ////////////////////////////////////////////////////////////////////////
 // get_H_type()
+template<uint32_t Z>
+static cudaError_t getPdschEncodeFunction(cudaFunction_t* function, bool parallel)
+{
+    if constexpr (Z >= 256 && Z % 32 == 0)
+    {
+        if (parallel)
+            return cudaGetFuncBySymbol(function, reinterpret_cast<void*>(ldpc_encode_in_bit_kernel<uint32_t, Z, true>));
+    }
+    return cudaGetFuncBySymbol(function, reinterpret_cast<void*>(ldpc_encode_in_bit_kernel<uint32_t, Z>));
+}
+
 char get_H_type(int BG, int iLS)
 {
     char H_type[2][8] =
@@ -618,6 +670,18 @@ cuphyStatus_t CUPHYWINAPI cuphySetupLDPCEncode(cuphyLDPCEncodeLaunchConfig_t ldp
     block_size.x = C_in_word >= 256 ? (Z == 2 ? 256 : 512) :
                    (Z >= 288 ? 1024 : 512);
 #endif
+    static const bool parallel_edges = std::getenv("CUPHY_PDSCH_LDPC_EDGES") != nullptr;
+    static const unsigned trial_threads = [] {
+        const char* value = std::getenv("CUPHY_PDSCH_LDPC_THREADS");
+        if (value && std::strcmp(value, "256") == 0) return 256u;
+        if (value && std::strcmp(value, "512") == 0) return 512u;
+        return 0u;
+    }();
+    if (trial_threads && Z >= 256 && Z % 32 == 0)
+        block_size.x = trial_threads;
+    if (std::getenv("CUPHY_PDSCH_TRACE_ENCODER") != nullptr)
+        std::fprintf(stderr, "PDSCH_ENCODER BG=%d Z=%d rows=%u cb=%d threads=%u\n",
+                     BG, Z, static_cast<unsigned>(num_rows), C_in_word, block_size.x);
 
     // We use a __grid_constant__ kernel parameter, so we pass the CPU descriptor and
     // its fields will be copied to constant memory.
@@ -664,7 +728,10 @@ cuphyStatus_t CUPHYWINAPI cuphySetupLDPCEncode(cuphyLDPCEncodeLaunchConfig_t ldp
     }
     #define LDPC_Z_CASE(_Z) \
         case _Z: \
-            {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&ldpc_device_function, reinterpret_cast<void*>(ldpc::ldpc_encode_in_bit_kernel<uint32_t, _Z>))); }\
+            { \
+                MemtraceDisableScope md; \
+                CUDA_CHECK(ldpc::getPdschEncodeFunction<_Z>(&ldpc_device_function, parallel_edges && block_size.x % 64 == 0)); \
+            } \
             break;
     switch (Z)
     {

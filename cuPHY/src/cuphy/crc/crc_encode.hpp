@@ -24,6 +24,7 @@ struct crcEncodeDescr
     const PdschPerTbParams* d_tbPrmsArray;
     bool            reverseBytes;
     bool            codeBlocksOnly;
+    bool            rawInput;
 };
 typedef struct crcEncodeDescr crcEncodeDescr_t;
 

@@ -16,6 +16,7 @@
  */
 
 #include <cuda_runtime.h>
+#include <cstdlib>
 #include <stdio.h>
 #include <vector>
 #include "G_CRC_16_P_LUT.h"
@@ -362,6 +363,62 @@ cuphyStatus_t launch(
 }
 
 // KERNEL computing CRC of Code Blocks and assembling the Transport Block
+__device__ uint32_t pdschCrcWord(uint32_t data, uint32_t lut[4][256])
+{
+    return lut[3][static_cast<uint8_t>(data)] ^ lut[2][static_cast<uint8_t>(data >> 8)] ^
+           lut[1][static_cast<uint8_t>(data >> 16)] ^ lut[0][static_cast<uint8_t>(data >> 24)];
+}
+
+// Accumulate adjacent words locally, then place the chunk in the final CRC
+// with one GF(2) product. The slicing-by-four table shifts the accumulated
+// remainder by 32 bits when it is placed above the next word.
+template<unsigned Bits, unsigned Words, typename Word, typename Power>
+__device__ uint32_t pdschCrcChunk(uint32_t begin, uint32_t count, const Word& word,
+                                  const Power* powers, uint32_t power_count,
+                                  uint32_t lut[4][256], uint32_t poly)
+{
+    if (begin >= count)
+        return 0;
+
+    // The terminal word already contains the polynomial's zero padding.
+    // Its legacy left shift gives it a different placement than the ordinary
+    // words, so keep its contribution separate.
+    const uint32_t end = min(begin + Words, count - 1);
+    const uint32_t tail = begin + Words >= count ? pdschCrcWord(word(count - 1) << Bits, lut) : 0;
+    if (end == begin)
+        return tail;
+
+    uint32_t crc = 0;
+    for (uint32_t i = begin; i < end; ++i)
+    {
+        crc = pdschCrcWord(word(i) ^ swap<32>(crc << (32 - Bits)), lut);
+    }
+
+    uint32_t power = powers[power_count - (count - end)];
+    uint32_t placed = 0;
+#pragma unroll
+    for (unsigned i = 0; i < Bits; ++i)
+    {
+        placed ^= (crc & 1u) ? power : 0;
+        power = (power << 1) ^ (power & (1u << (Bits - 1)) ? poly : 0);
+        crc >>= 1;
+    }
+    return (placed & ((1u << Bits) - 1u)) ^ tail;
+}
+
+__device__ uint32_t pdschInputWord(const uint32_t* data, uint32_t word, uint32_t bytes, bool raw)
+{
+    const uint32_t offset = word * 4;
+    if (!raw || offset + 4 <= bytes)
+        return data[word];
+    uint32_t padded = 0;
+    const auto* source = reinterpret_cast<const uint8_t*>(data);
+    for (unsigned i = 0; i < 4 && offset + i < bytes; ++i)
+        padded |= static_cast<uint32_t>(source[offset + i]) << (8 * i);
+    return padded;
+}
+
+template<unsigned WordsPerThread, bool Packed = false>
 __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
     uint32_t*          outputCBCRCs = desc.d_cbCRCs;
@@ -449,6 +506,52 @@ __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEnco
 
     uint8_t* tbCRCBytes = reinterpret_cast<uint8_t*>(tbCRCs);
 
+    if constexpr (Packed)
+    {
+        const uint32_t start_byte = total_src_tb_offset + CB_id * codeBlockDataByteSize;
+        const bool tail_cb = per_CB_CRC_byte_size && CB_id + 1 == tbPrmsArray[TB_id].num_CBs;
+        const uint32_t source_bytes = codeBlockDataByteSize - (tail_cb ? 3 : 0);
+        const auto* source = desc.d_inputTransportBlocks;
+        const uint32_t tb_bytes = tbPrmsArray[TB_id].tbSize;
+        for (uint32_t w = threadIdx.x; w < totalSize; w += blockDim.x)
+        {
+            const unsigned cb_byte = 4 * w;
+            uint32_t packed = 0;
+            if (cb_byte + 4 <= source_bytes)
+            {
+                const uint32_t index = (start_byte + cb_byte) / 4;
+                const unsigned shift = (start_byte % 4) * 8;
+                packed = pdschInputWord(source, index, tb_bytes, desc.rawInput) >> shift;
+                if (shift)
+                    packed |= pdschInputWord(source, index + 1, tb_bytes, desc.rawInput) << (32 - shift);
+                if (desc.rawInput)
+                    packed = swap<32>(__brev(packed));
+            }
+            else
+            {
+                for (unsigned j = 0; j < 4 && cb_byte + j < codeBlockDataByteSize; ++j)
+                {
+                    const uint32_t i = cb_byte + j;
+                    uint32_t value;
+                    if (i < source_bytes)
+                    {
+                        value = d_inputTransportBlocks[start_byte + i];
+                        if (desc.rawInput)
+                            value = __brev(value) >> 24;
+                    }
+                    else
+                    {
+                        value = tbCRCBytes[TB_id * sizeof(uint32_t) + i - source_bytes];
+                    }
+                    packed |= value << (j * 8);
+                }
+            }
+            shmemBuf[w] = packed;
+            reinterpret_cast<uint32_t*>(CB_output_bytes)[w] = packed;
+        }
+    }
+    else
+    {
 #if((__CUDACC_VER_MAJOR__ >= 12) || (__CUDACC_VER_MAJOR__ == 11 && (__CUDACC_VER_MINOR__ >= 1)))
     auto group = cg::this_thread_block();
     cg::memcpy_async(group, shmemBuf + MAX_WORDS_PER_CODE_BLOCK, CB_input_words, sizeof(uint32_t) * CB_data_word_size);
@@ -509,21 +612,51 @@ __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEnco
     {
         dataBytes[threadIdx.x] = 0x0;
     }
+    }
     __syncthreads();
 
-    while(tid < size)
+    const auto word = [&](uint32_t i) {
+        uint32_t value = shmemBuf[i];
+        if constexpr (Packed)
+        {
+            const unsigned shift = cbShiftBytes * 8;
+            if (shift)
+            {
+                value <<= shift;
+                if (i)
+                    value |= shmemBuf[i - 1] >> (32 - shift);
+            }
+        }
+        return reverseBytes ? swap<32>(__brev(value)) : value;
+    };
+    if constexpr (WordsPerThread > 1)
+    {
+        for (uint32_t first = tid * WordsPerThread; first < size; first += blockDim.x * WordsPerThread)
+        {
+            if (tbPrmsArray[blockIdx.y].num_CBs > 1)
+            {
+                crc ^= pdschCrcChunk<24, WordsPerThread>(first, size, word, G_CRC_24_B_P_LUT,
+                         G_CRC_24_B_P_LUT_SIZE, G_CRC_24_B_256_LUT, *POLY_B);
+            }
+            else if (crcPolyBitSize == SMALL_L_BITS)
+            {
+                crc ^= pdschCrcChunk<16, WordsPerThread>(first, size, word, G_CRC_16_P_LUT,
+                         G_CRC_16_P_LUT_SIZE, G_CRC_16_256_LUT, *POLY_16);
+            }
+            else
+            {
+                crc ^= pdschCrcChunk<24, WordsPerThread>(first, size, word, G_CRC_24_A_P_LUT,
+                         G_CRC_24_A_P_LUT_SIZE, G_CRC_24_A_256_LUT, *POLY_A);
+            }
+        }
+    }
+    else while(tid < size)
     {
         // CRC "map"
 
         // inVal = inputCodeBlocks[tbBase + cbBase + tid];
         // CRC "map"
-        inVal = shmemBuf[tid];
-
-        if(reverseBytes)
-        {
-            inVal = __brev(inVal);
-            inVal = swap<32>(inVal);
-        }
+        inVal = word(tid);
 
         // If transport block is small (single code block) compute CRC using TB polynomial and skip TB CRC computation in next kernel
         if(tbPrmsArray[blockIdx.y].num_CBs <= 1)
@@ -615,6 +748,7 @@ __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEnco
 }
 
 // KERNEL computing CRC of transport block; two levels (block and grid) of
+template<unsigned WordsPerThread>
 __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
     uint32_t*          outputTBCRCs = desc.d_tbCRCs;
@@ -651,42 +785,23 @@ __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crc
     // Word size
     tbBase >>= 2; // divide by sizeof(uint32_t)
 
-    int      crc   = 0;
-    uint32_t in    = 0;
-    uint32_t inVal = 0;
-    uint64_t inPad = 0;
-    /*
-    if(tid < tbSize){
-	    shmemBuf[threadIdx.x + 1] = *(inputTBs + tbBase + tid);
-    if(threadIdx.x == 0)
-	    shmemBuf[0] = tid == 0 ? 0 : *(inputTBs + tbBase + tid - 1);
-    }
-    __syncthreads();
-*/
-    if(tid < tbSize)
+    const auto word = [&](uint32_t i) {
+        const uint32_t current = pdschInputWord(inputTBs + tbBase, i, tbPrmsArray[blockIdx.y].tbSize, desc.rawInput);
+        const uint32_t previous = i ? pdschInputWord(inputTBs + tbBase, i - 1, tbPrmsArray[blockIdx.y].tbSize, desc.rawInput) : 0;
+        const uint64_t pair = (static_cast<uint64_t>(current) << 32) | previous;
+        const uint32_t value = pair >> (32 - tbShiftBytes * 8);
+        return reverseBytes && !desc.rawInput ? swap<32>(__brev(value)) : value;
+    };
+
+    uint32_t crc = 0;
+    if constexpr (WordsPerThread > 1)
     {
-        if(tid == 0)
-        {
-            in = *(inputTBs + tbBase + tid);
-            //   in    = shmemBuf[threadIdx.x + 1];
-            inVal = (in << (tbShiftBytes * 8)) & 0xffffffff;
-        }
-        else
-        {
-            in = *(inputTBs + tbBase + tid);
-            // in    = shmemBuf[threadIdx.x + 1];
-            inPad = (uint64_t)in << sizeof(uint32_t) * 8;
-            inPad ^= *(inputTBs + tbBase + tid - 1);
-            // inPad ^= shmemBuf[threadIdx.x];
-            inVal = (inPad >> (32 - (tbShiftBytes * 8))) & 0xffffffff;
-        }
-
-        if(reverseBytes)
-        { // reverseBytes reverses bit order and reorders bytes (endianness change)
-            inVal = __brev(inVal);
-            inVal = swap<32>(inVal);
-        }
-
+        crc = pdschCrcChunk<24, WordsPerThread>(tid * WordsPerThread, tbSize, word,
+                 G_CRC_24_A_P_LUT, G_CRC_24_A_P_LUT_SIZE, G_CRC_24_A_256_LUT, *POLY_A);
+    }
+    else if(tid < tbSize)
+    {
+        uint32_t inVal = word(tid);
         int      offset = G_CRC_24_A_P_LUT_SIZE - tbSize + tid;
         uint32_t tabVal;
 
@@ -722,6 +837,17 @@ __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crc
 }
 
 } // namespace crc
+
+static unsigned pdschCrcWordsPerThread(const char* setting)
+{
+    const char* value = std::getenv(setting);
+    if (value && value[0] && value[1] == '\0')
+    {
+        if (value[0] == '2') return 2;
+        if (value[0] == '4') return 4;
+    }
+    return 1;
+}
 
 cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEncodeLaunchConfig,
                                               uint32_t*                    d_cbCRCs,
@@ -809,6 +935,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     desc.d_codeBlocks           = d_codeBlocks;
     desc.d_tbPrmsArray          = d_tbPrmsArray;
     desc.reverseBytes           = (reverseBytes == 1);
+    desc.rawInput               = false;
 
     // Optional descriptor copy to GPU memory
     // When running as part of a pipeline, it's better to do a single copy of all descriptors in the pipeline,
@@ -829,7 +956,13 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     dim3           gCBSize(gridSizeCBX, gridSizeCBY);
     uint32_t       tbSize = (maxTBByteSize + sizeof(uint32_t) - 1) / sizeof(uint32_t);
 
-    uint32_t gridSizeTBX = (tbSize + blockSize - 1) / blockSize;
+    static const unsigned tb_words = pdschCrcWordsPerThread("CUPHY_PDSCH_TB_CRC_WORDS");
+    static const unsigned cb_words = pdschCrcWordsPerThread("CUPHY_PDSCH_CB_CRC_WORDS");
+    static const bool packed = std::getenv("CUPHY_PDSCH_CRC_PACKED") || std::getenv("CUPHY_PDSCH_RAW_CRC");
+    const unsigned tb_group = reverseBytes ? tb_words : 1;
+    const unsigned cb_group = reverseBytes ? cb_words : 1;
+    const unsigned words_per_block = blockSize * tb_group;
+    uint32_t gridSizeTBX = (tbSize + words_per_block - 1) / words_per_block;
     uint32_t gridSizeTBY = nTBs;
     dim3     gTBSize(gridSizeTBX, gridSizeTBY);
 
@@ -839,10 +972,23 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
 
     // When running as part of the PDSCH pipeline (!enable_desc_async_copy),
     // update the kernel functions only during the first call to cuphySetupCrcEncode. Doing so is OK as they are not templated and do not change.
-    if(enable_desc_async_copy || (crcEncodeLaunchConfig->m_kernelNodeParams[0].func == nullptr) || (crcEncodeLaunchConfig->m_kernelNodeParams[1].func == nullptr))
+    if(enable_desc_async_copy || tb_words > 1 || cb_words > 1 ||
+       (crcEncodeLaunchConfig->m_kernelNodeParams[0].func == nullptr) || (crcEncodeLaunchConfig->m_kernelNodeParams[1].func == nullptr))
     {
-        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&TB_device_function, reinterpret_cast<void*>(crc::crcDownlinkPdschTransportBlockKernel)));}
-        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&CB_device_function, reinterpret_cast<void*>(crc::crcDownlinkPdschCodeBlocksKernel)));}
+        auto tb = crc::crcDownlinkPdschTransportBlockKernel<1>;
+        if (tb_group == 2) tb = crc::crcDownlinkPdschTransportBlockKernel<2>;
+        if (tb_group == 4) tb = crc::crcDownlinkPdschTransportBlockKernel<4>;
+        auto cb = crc::crcDownlinkPdschCodeBlocksKernel<1>;
+        if (cb_group == 2) cb = crc::crcDownlinkPdschCodeBlocksKernel<2>;
+        if (cb_group == 4) cb = crc::crcDownlinkPdschCodeBlocksKernel<4>;
+        if (packed)
+        {
+            cb = crc::crcDownlinkPdschCodeBlocksKernel<1, true>;
+            if (cb_group == 2) cb = crc::crcDownlinkPdschCodeBlocksKernel<2, true>;
+            if (cb_group == 4) cb = crc::crcDownlinkPdschCodeBlocksKernel<4, true>;
+        }
+        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&TB_device_function, reinterpret_cast<void*>(tb)));}
+        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&CB_device_function, reinterpret_cast<void*>(cb)));}
 
         crcEncodeLaunchConfig->m_kernelNodeParams[0].func = TB_device_function;
         crcEncodeLaunchConfig->m_kernelNodeParams[1].func = CB_device_function;
