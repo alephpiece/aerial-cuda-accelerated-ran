@@ -454,6 +454,29 @@ private:
     CUgraphExec exec_graph;
     void createAndInstantiateGraph();
 
+#if defined(__HIP_PLATFORM_AMD__)
+    struct CompactGraph
+    {
+        CompactGraph() = default;
+        CompactGraph(const CompactGraph&) = delete;
+        CompactGraph& operator=(const CompactGraph&) = delete;
+        ~CompactGraph();
+
+        CUgraph graph{};
+        CUgraphExec exec{};
+        std::array<CUgraphNode, 6> nodes{};
+    };
+
+    std::array<std::unique_ptr<CompactGraph>, 2> m_compact_graphs{};
+    CUgraphExec m_compact_exec{};
+    bool m_compact_graphs_enabled{};
+    bool m_general_graph_launched{};
+
+    void createCompactGraphsIfSupported();
+    std::unique_ptr<CompactGraph> createCompactGraph(bool include_tb_crc);
+    CUgraphExec updateCompactGraph();
+#endif
+
     std::vector<CUgraphNode> m_crcEncodeNodesMultipleCells;
     std::vector<CUgraphNode> m_ldpcEncodeNodesMultipleCells;
     std::vector<CUgraphNode> m_rmNodesMultipleCells;
