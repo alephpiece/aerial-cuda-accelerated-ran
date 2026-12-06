@@ -807,6 +807,57 @@ cuphyStatus_t decoder::decode_tb(const cuphyLDPCDecodeDesc_t&  decodeDesc,
     if(0 == algoIndex)
     {
         algoIndex = choose_algo(decodeDesc.config);
+#if defined(__HIP_PLATFORM_AMD__)
+        if(algoIndex == LDPC_ALGO_SHM_INDEX_FP_DESC_DYN)
+        {
+            int currentDevice = -1;
+            if(hipGetDevice(&currentDevice) != hipSuccess)
+            {
+                return CUPHY_STATUS_INTERNAL_ERROR;
+            }
+
+            // Implicit streams are bound to the calling thread's current device.
+            hipDevice_t launchDevice = currentDevice;
+            if(strm && strm != hipStreamLegacy && strm != hipStreamPerThread &&
+               hipStreamGetDevice(strm, &launchDevice) != hipSuccess)
+            {
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            if(launchDevice != deviceIndex_)
+            {
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+
+            // Resolve the TB descriptor on the stream's device. Restore the
+            // caller's device before launching through the original stream.
+            cuphyLDPCDecodeLaunchConfig_t launchConfig{};
+            launchConfig.decode_desc = decodeDesc;
+            const bool switchDevice = launchDevice != currentDevice;
+            if(switchDevice && hipSetDevice(launchDevice) != hipSuccess)
+            {
+                return CUPHY_STATUS_INTERNAL_ERROR;
+            }
+
+            cuphyStatus_t status;
+            try
+            {
+                status = get_launch_config(launchConfig);
+            }
+            catch(...)
+            {
+                status = CUPHY_STATUS_INTERNAL_ERROR;
+            }
+            if(switchDevice && hipSetDevice(currentDevice) != hipSuccess)
+            {
+                return CUPHY_STATUS_INTERNAL_ERROR;
+            }
+            if(status != CUPHY_STATUS_SUCCESS)
+            {
+                return status;
+            }
+            algoIndex = launchConfig.decode_desc.config.algo;
+        }
+#endif
     }
     //------------------------------------------------------------------
     // Forward to the appropriate algorithm handler
@@ -907,6 +958,65 @@ cuphyStatus_t decoder::get_launch_config(cuphyLDPCDecodeLaunchConfig_t& launchCo
         {
             return CUPHY_STATUS_UNSUPPORTED_CONFIG;
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        if(chosenAlgoIndex == LDPC_ALGO_SHM_INDEX_FP_DESC_DYN)
+        {
+            const auto& config = launchConfig.decode_desc.config;
+            if(config.BG != 1 && config.BG != 2)
+            {
+                return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+            }
+
+            // The function handle is resolved for the current device, which
+            // must match the device on which this decoder was created.
+            int launchDevice = -1;
+            if(hipGetDevice(&launchDevice) != hipSuccess || launchDevice != deviceIndex_)
+            {
+                return CUPHY_STATUS_INTERNAL_ERROR;
+            }
+            const int blockLimit = max_shmem_per_block_optin();
+
+            for(const auto candidate : {LDPC_ALGO_SHM_INDEX_FP_DESC_DYN,
+                                        LDPC_ALGO_REG_INDEX_FP_DESC_DYN})
+            {
+                const auto& algorithm = algos_[candidate];
+                if(!algorithm)
+                {
+                    continue;
+                }
+
+                // Both implementations validate the configuration while
+                // constructing their actual TB kernel and launch geometry.
+                const auto status = algorithm->get_launch_config(*this, launchConfig);
+                if(status != CUPHY_STATUS_SUCCESS)
+                {
+                    return status;
+                }
+                if(!launchConfig.kernel_args[1])
+                {
+                    return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+                }
+
+                const auto& node = launchConfig.kernel_node_params_driver;
+                int staticBytes = 0;
+                int dynamicLimit = 0;
+                if(hipFuncGetAttribute(&staticBytes, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, node.func) != hipSuccess ||
+                   hipFuncGetAttribute(&dynamicLimit, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, node.func) != hipSuccess)
+                {
+                    return CUPHY_STATUS_INTERNAL_ERROR;
+                }
+
+                if(staticBytes >= 0 && staticBytes <= blockLimit && dynamicLimit >= 0 &&
+                   node.sharedMemBytes <= static_cast<unsigned>(blockLimit - staticBytes) &&
+                   node.sharedMemBytes <= static_cast<unsigned>(dynamicLimit))
+                {
+                    launchConfig.decode_desc.config.algo = static_cast<int16_t>(candidate);
+                    return CUPHY_STATUS_SUCCESS;
+                }
+            }
+            return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+        }
+#endif
         gsl_Expects(chosenAlgoIndex <= std::numeric_limits<int16_t>::max());
         algoIndex = static_cast<int16_t>(chosenAlgoIndex);
         launchConfig.decode_desc.config.algo = algoIndex;
