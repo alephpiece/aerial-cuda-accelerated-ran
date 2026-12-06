@@ -18,10 +18,10 @@
 #include "pdsch_tx.hpp"
 #include "utils.cuh"
 #include "cuphy_internal.h"
-#include "crc_encode.hpp"
-#include <cstdlib>
 
 #if defined(__HIP_PLATFORM_AMD__)
+#include "crc_encode.hpp"
+#include <cstdlib>
 #include <cstring>
 #endif
 
@@ -50,6 +50,7 @@
 
 using namespace cuphy;
 
+#if defined(__HIP_PLATFORM_AMD__)
 bool setupPdschCrcLdpcTrial(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            const cuphyCrcEncodeLaunchConfig& crc,
                            const cuphyLDPCEncodeLaunchConfig& enc, unsigned z, bool shared,
@@ -60,6 +61,7 @@ static bool directCrcTrialEnabled()
     static const bool enabled = std::getenv("CUPHY_PDSCH_RAW_CRC") != nullptr;
     return enabled;
 }
+#endif
 
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
 {
@@ -1775,6 +1777,7 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
     {
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Invalid argument(s) for cuphySetupCrcEncode");
     }
+#if defined(__HIP_PLATFORM_AMD__)
     else if (directCrcTrialEnabled() && REVERT_TO_ASYNC_COPIES == 1 && !pdsch_data_in_is_gpu_buffer &&
              num_cells == 1 && num_TBs == 1 && !read_TB_CRC && kernel_params[0].testModel == 0 &&
              kernel_params[0].tbStartOffset % sizeof(uint32_t) == 0)
@@ -1784,13 +1787,16 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
             d_prepare_crc_input_buffer.get() + kernel_params[0].tbStartOffset);
         crc.rawInput = true;
     }
+#endif
     return status;
 }
 
 
 void PdschTx::runCRCMultipleCells(cudaStream_t cuda_strm, bool ref_check)
 {
+#if defined(__HIP_PLATFORM_AMD__)
     if (!static_cast<const crcEncodeDescr_t*>(m_crc_encode_launch_cfg->m_desc)->rawInput)
+#endif
     {
         CUresult status_prepare = launch_kernel(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams, cuda_strm);
         if (status_prepare != CUDA_SUCCESS)
