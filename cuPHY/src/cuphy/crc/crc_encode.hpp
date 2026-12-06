@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 struct crcEncodeDescr
 {
     uint32_t*     d_cbCRCs;

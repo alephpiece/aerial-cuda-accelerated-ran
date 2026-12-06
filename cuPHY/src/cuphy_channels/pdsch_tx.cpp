@@ -50,6 +50,11 @@
 
 using namespace cuphy;
 
+bool setupPdschCrcLdpcTrial(CUDA_KERNEL_NODE_PARAMS& node, void** args,
+                           const cuphyCrcEncodeLaunchConfig& crc,
+                           const cuphyLDPCEncodeLaunchConfig& enc, unsigned z, bool shared,
+                           const cuphyPdschDmrsLaunchConfig* dmrs);
+
 static bool directCrcTrialEnabled()
 {
     static const bool enabled = std::getenv("CUPHY_PDSCH_RAW_CRC") != nullptr;
@@ -3230,7 +3235,7 @@ std::unique_ptr<PdschTx::CompactGraph> PdschTx::createCompactGraph(bool include_
 {
     // Seed the fixed chain with the same argument layouts as the general graph.
     // Setup replaces every active node before the graph can be launched.
-    const std::array placeholders{
+    const std::array<const CUDA_KERNEL_NODE_PARAMS*, 6> placeholders{
         directCrcTrialEnabled() ? nullptr : &m_emptyNodeParamsDriver,
         include_tb_crc ? &m_emptyNodeParamsDriver_48B : nullptr,
         &m_emptyNodeParamsDriver_48B,
@@ -3238,16 +3243,21 @@ std::unique_ptr<PdschTx::CompactGraph> PdschTx::createCompactGraph(bool include_
         &m_emptyNodeParamsDriver,
         &m_emptyNodeParamsDriver,
     };
+    return instantiateCompactGraph(placeholders);
+}
 
+std::unique_ptr<PdschTx::CompactGraph> PdschTx::instantiateCompactGraph(
+    const std::array<const CUDA_KERNEL_NODE_PARAMS*, 6>& params)
+{
     auto compact = std::make_unique<CompactGraph>();
     CU_CHECK_EXCEPTION(cuGraphCreate(&compact->graph, 0));
     const CUgraphNode* previous = nullptr;
-    for (size_t i = 0; i < placeholders.size(); ++i)
+    for (size_t i = 0; i < params.size(); ++i)
     {
-        if (placeholders[i] != nullptr)
+        if (params[i] != nullptr)
         {
             CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&compact->nodes[i], compact->graph, previous,
-                                                  previous ? 1 : 0, placeholders[i]));
+                                                  previous ? 1 : 0, params[i]));
             previous = &compact->nodes[i];
         }
     }
@@ -3272,8 +3282,9 @@ CUgraphExec PdschTx::updateCompactGraph()
         return nullptr;
     }
 
-    const CompactGraph& compact = *m_compact_graphs[cell_max_CBs > 1];
-    const std::array params{
+    const bool multiple_cbs = cell_max_CBs > 1;
+    const CompactGraph* compact = m_compact_graphs[multiple_cbs].get();
+    std::array<const CUDA_KERNEL_NODE_PARAMS*, 6> params{
         &m_prepare_crc_encode_launch_cfg->m_kernelNodeParams,
         &m_crc_encode_launch_cfg->m_kernelNodeParams[0],
         &m_crc_encode_launch_cfg->m_kernelNodeParams[1],
@@ -3281,11 +3292,42 @@ CUgraphExec PdschTx::updateCompactGraph()
         &m_rate_matching_launch_cfg->m_kernelNodeParams[0],
         &m_dmrs_launch_cfg->m_kernelNodeParams,
     };
-    for (size_t i = 0; i < compact.nodes.size(); ++i)
+    static const bool fuse = std::getenv("CUPHY_PDSCH_FUSE_CRC_LDPC") != nullptr;
+    static const bool shared = std::getenv("CUPHY_PDSCH_FUSE_CRC_LDS") != nullptr;
+    static const bool embed_dmrs = std::getenv("CUPHY_PDSCH_FUSE_DMRS") != nullptr;
+    if (fuse && setupPdschCrcLdpcTrial(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(),
+            *m_crc_encode_launch_cfg, m_ldpc_encode_launch_cfg[0], kernel_params[0].Zc, shared,
+            embed_dmrs ? m_dmrs_launch_cfg.get() : nullptr))
     {
-        if (compact.nodes[i] != nullptr)
+        if (directCrcTrialEnabled())
+            params[0] = nullptr;
+        if (!multiple_cbs)
+            params[1] = nullptr;
+        params[2] = &m_fused_crc_ldpc;
+        params[3] = nullptr;
+        if (embed_dmrs)
+            params[5] = nullptr;
+        auto& cached = m_fused_compact_graphs[multiple_cbs];
+        if (!cached)
         {
-            const CUresult status = cuGraphExecKernelNodeSetParams(compact.exec, compact.nodes[i], params[i]);
+            try
+            {
+                cached = instantiateCompactGraph(params);
+                return cached->exec;
+            }
+            catch (const std::exception& error)
+            {
+                NVLOGW_FMT(NVLOG_PDSCH, "Fused CRC-LDPC trial uses the general Graph: {}", error.what());
+                return nullptr;
+            }
+        }
+        compact = cached.get();
+    }
+    for (size_t i = 0; i < compact->nodes.size(); ++i)
+    {
+        if (compact->nodes[i] != nullptr)
+        {
+            const CUresult status = cuGraphExecKernelNodeSetParams(compact->exec, compact->nodes[i], params[i]);
             if (status != CUDA_SUCCESS)
             {
                 m_compact_graphs_enabled = false;
@@ -3295,7 +3337,7 @@ CUgraphExec PdschTx::updateCompactGraph()
             }
         }
     }
-    return compact.exec;
+    return compact->exec;
 }
 #endif
 

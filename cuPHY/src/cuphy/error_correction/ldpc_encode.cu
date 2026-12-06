@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "../crc/pdsch_crc_device.cuh"
+#include "../pdsch_dmrs/pdsch_dmrs_tile.cuh"
 
 namespace cg = cooperative_groups;
 
@@ -309,8 +311,8 @@ __device__ void multiply_info_parallel_edges(int bg, uint32_t kb, const uint32_t
 }
 
 // ldpc_encode_in_bit_kernel()
-template <typename DType, uint32_t Z, bool ParallelEdges = false>
-__global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDescr_t desc)
+template <typename DType, uint32_t Z, bool ParallelEdges, bool Prefilled = false>
+__device__ __forceinline__ void encodePdschCodeBlock(const ldpcEncodeDescr_t& desc, DType* sbuf)
 {
     if (blockIdx.y >= desc.num_TBs) return;
 
@@ -324,7 +326,6 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
     constexpr size_t elem_size = sizeof(DType) * 8;
     constexpr int    num_tdbv = (Z / elem_size + int(Z % elem_size != 0));
 
-    extern __shared__ DType sbuf[];
     DType*                  info_vec = sbuf;
     DType*                  d_or_m   = sbuf + num_tdbv * Kb;
 
@@ -336,6 +337,8 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
     // Each thread block processes different code blocks
     for(int c = blockIdx.x; c < C_in_word; c += gridDim.x)
     {
+        if constexpr (!Prefilled)
+        {
         // Step 1. Load a code block segment into the on-chip SMEM
 #if defined(__HIP_PLATFORM_AMD__)
         load_encode_words<Z>(desc.input[blockIdx.y], info_vec, c, Kb, K_in_word);
@@ -347,6 +350,7 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
                                                  K_in_word,
                                                  block);
 #endif
+        }
 
         if constexpr (ParallelEdges)
             multiply_info_parallel_edges<Z>(BG, Kb, info_vec, d_or_m, num_rows);
@@ -472,8 +476,33 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
     }
 }
 
-////////////////////////////////////////////////////////////////////////
-// get_H_type()
+template<typename DType, uint32_t Z, bool ParallelEdges = false>
+__global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDescr_t desc)
+{
+    extern __shared__ DType sbuf[];
+    encodePdschCodeBlock<DType, Z, ParallelEdges>(desc, sbuf);
+}
+
+template<uint32_t Z, bool Shared>
+__global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t crc_desc,
+                                      const __grid_constant__ ldpcEncodeDescr_t ldpc_desc,
+                                      const pdschDmrsDescr_t* dmrs_desc)
+{
+    if (dmrs_desc)
+    {
+        const auto code_blocks = crc_desc.d_tbPrmsArray[0].num_CBs;
+        if (blockIdx.x >= code_blocks)
+        {
+            pdsch_device::pdschDmrsTile<false, __half2>(dmrs_desc, 0, blockIdx.x - code_blocks);
+            return;
+        }
+    }
+    extern __shared__ uint32_t sbuf[];
+    crc::buildPdschCodeBlock<1, true, Shared>(crc_desc, sbuf);
+    __syncthreads();
+    encodePdschCodeBlock<uint32_t, Z, true, Shared>(ldpc_desc, sbuf);
+}
+
 template<uint32_t Z>
 static cudaError_t getPdschEncodeFunction(cudaFunction_t* function, bool parallel)
 {
@@ -512,6 +541,53 @@ int get_encode_cta_size(int Z, int num_rows)
 }
 
 } // namespace ldpc
+
+bool setupPdschCrcLdpcTrial(CUDA_KERNEL_NODE_PARAMS& node, void** args,
+                           const cuphyCrcEncodeLaunchConfig& crc,
+                           const cuphyLDPCEncodeLaunchConfig& enc, unsigned z, bool shared,
+                           const cuphyPdschDmrsLaunchConfig* dmrs)
+{
+    const auto& cb = crc.m_kernelNodeParams[1];
+    const auto& ld = enc.m_kernelNodeParams;
+    if (cb.gridDimX != ld.gridDimX || cb.gridDimY != 1 || ld.gridDimY != 1 ||
+        ld.blockDimX % 64 != 0 || ld.blockDimX == 0 ||
+        (dmrs && (ld.blockDimX < 256 || dmrs->m_kernelNodeParams.gridDimY != 1)))
+        return false;
+
+    cudaFunction_t kernel{};
+    cudaError_t status;
+#define PDSCH_FUSED_Z(Z) \
+    case Z: \
+        if (shared) \
+            status = cudaGetFuncBySymbol(&kernel, reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, true>)); \
+        else \
+            status = cudaGetFuncBySymbol(&kernel, reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false>)); \
+        break;
+    switch (z)
+    {
+        PDSCH_FUSED_Z(256)
+        PDSCH_FUSED_Z(288)
+        PDSCH_FUSED_Z(320)
+        PDSCH_FUSED_Z(352)
+        PDSCH_FUSED_Z(384)
+        default: return false;
+    }
+#undef PDSCH_FUSED_Z
+    if (status != cudaSuccess)
+        return false;
+
+    args[0] = crc.m_desc;
+    args[1] = ld.kernelParams[0];
+    static const pdschDmrsDescr_t* no_dmrs = nullptr;
+    args[2] = dmrs ? dmrs->m_kernelNodeParams.kernelParams[0] : &no_dmrs;
+    node = ld;
+    node.func = kernel;
+    node.sharedMemBytes = std::max(cb.sharedMemBytes, ld.sharedMemBytes);
+    node.kernelParams = args;
+    if (dmrs)
+        node.gridDimX += dmrs->m_kernelNodeParams.gridDimX;
+    return true;
+}
 
 cuphyStatus_t CUPHYWINAPI cuphySetupLDPCEncode(cuphyLDPCEncodeLaunchConfig_t ldpcEncodeLaunchConfig,
                                                cuphyTensorDescriptor_t       inDesc,

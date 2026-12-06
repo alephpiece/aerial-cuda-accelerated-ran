@@ -468,12 +468,17 @@ private:
     };
 
     std::array<std::unique_ptr<CompactGraph>, 2> m_compact_graphs{};
+    std::array<std::unique_ptr<CompactGraph>, 2> m_fused_compact_graphs{};
+    CUDA_KERNEL_NODE_PARAMS m_fused_crc_ldpc{};
+    std::array<void*, 3> m_fused_crc_ldpc_args{};
     CUgraphExec m_compact_exec{};
     bool m_compact_graphs_enabled{};
     bool m_general_graph_launched{};
 
     void createCompactGraphsIfSupported();
     std::unique_ptr<CompactGraph> createCompactGraph(bool include_tb_crc);
+    std::unique_ptr<CompactGraph> instantiateCompactGraph(
+        const std::array<const CUDA_KERNEL_NODE_PARAMS*, 6>& params);
     CUgraphExec updateCompactGraph();
 #endif
 
