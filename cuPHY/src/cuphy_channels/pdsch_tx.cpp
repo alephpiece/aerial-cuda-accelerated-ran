@@ -19,6 +19,10 @@
 #include "utils.cuh"
 #include "cuphy_internal.h"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cstring>
+#endif
+
 #define DBG_PDSCH_CRC 0
 #define PRINT_CONFIG 0
 #define PRINT_CSV_FRIENDLY_CONFIG 0 // Printed at the end of the setup phase. TODO Set to 1, if needed.
@@ -1387,12 +1391,19 @@ cuphyStatus_t PdschTx::expandParametersMultipleCells(cuphyPdschDynPrms_t* dyn_pa
         m_component_descrs.asyncCpuToGpuCpy(cuda_strm);
     }
 
-    // Grap update can take some time; ensure bulk async. copy has been issued beforehand
+    // Issue the bulk copy before updating graph node parameters.
+#if defined(__HIP_PLATFORM_AMD__)
+    m_compact_exec = nullptr;
+#endif
     if(graph_mode)
     {
-        // Graph has been instantiated in the constructor
-        updateNodeParamsMultipleCells(); // in exec_graph
-        //CU_CHECK_EXCEPTION(cuGraphUpload(exec_graph, cuda_strm));
+#if defined(__HIP_PLATFORM_AMD__)
+        m_compact_exec = updateCompactGraph();
+        if (m_compact_exec == nullptr)
+#endif
+        {
+            updateNodeParamsMultipleCells();
+        }
     }
 
     for (int cell = 0; cell < num_cells; cell += 1) {
@@ -3027,13 +3038,20 @@ cuphyStatus_t PdschTx::RunMultipleCells(const cudaStream_t& cuda_strm, bool ref_
     {
         {
         MemtraceDisableScope md; //FIXME temporary
+#if defined(__HIP_PLATFORM_AMD__)
+        CUresult e = cuGraphLaunch(m_compact_exec ? m_compact_exec : exec_graph, cuda_strm);
+#else
         CUresult e = cuGraphLaunch(exec_graph, cuda_strm);
+#endif
         if (e != CUDA_SUCCESS) {
             const char* pErrStr;
             CUresult str_e = cuGetErrorString(e, &pErrStr);
             NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Invalid graph launch for PDSCH ({}, {}).", e, (str_e == CUDA_SUCCESS) ? pErrStr : "CUDA error");
             return CUPHY_STATUS_INTERNAL_ERROR;
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        m_general_graph_launched = true;
+#endif
         }
 
         if(ref_check)
@@ -3085,7 +3103,7 @@ void PdschTx::createAndInstantiateGraph()
     // memory allocation during graph kernel node update. All PDSCH kernels have a single kernel argument.
     // Use of CUPHY_CHECK(cuphySetEmptyKernelNodeParams(&m_emptyNode0paramDriver)) would only be applicable if
     // kernel had no args.
-    void* arg;
+    void* arg = nullptr;
     void* kernelParams[1] = {&arg};
     CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNodeParamsDriver, 1, &kernelParams[0]));
     total_LDPC_kernel_configs = 1; // hardcoded assumes ones LDPC kernel launched; will be updated properly in first setup
@@ -3143,8 +3161,125 @@ void PdschTx::createAndInstantiateGraph()
     disableCsirsPrepNodesMultipleCells();
     prev_had_CSIRS_params = false;
     total_LDPC_kernel_configs = 0; // reset to 0 before first setup is called
+#if defined(__HIP_PLATFORM_AMD__)
+    createCompactGraphsIfSupported();
+#endif
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+PdschTx::CompactGraph::~CompactGraph()
+{
+    if (exec && cuGraphExecDestroy(exec) != CUDA_SUCCESS)
+    {
+        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Could not destroy compact PDSCH graph executable");
+    }
+    if (graph && cuGraphDestroy(graph) != CUDA_SUCCESS)
+    {
+        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Could not destroy compact PDSCH graph");
+    }
+}
+
+void PdschTx::createCompactGraphsIfSupported()
+{
+    if (aas_mode || read_TB_CRC)
+    {
+        return;
+    }
+
+    int device;
+    hipDeviceProp_t properties{};
+    if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess ||
+        std::strncmp(properties.gcnArchName, "gfx936", 6) != 0 ||
+        (properties.gcnArchName[6] != '\0' && properties.gcnArchName[6] != ':'))
+    {
+        return;
+    }
+
+    try
+    {
+        auto single_cb = createCompactGraph(false);
+        auto multiple_cbs = createCompactGraph(true);
+        m_compact_graphs[false] = std::move(single_cb);
+        m_compact_graphs[true] = std::move(multiple_cbs);
+        m_compact_graphs_enabled = true;
+    }
+    catch (const std::exception& error)
+    {
+        NVLOGW_FMT(NVLOG_PDSCH, "Using the general PDSCH graph after compact graph creation failed: {}", error.what());
+    }
+}
+
+std::unique_ptr<PdschTx::CompactGraph> PdschTx::createCompactGraph(bool include_tb_crc)
+{
+    // Seed the fixed chain with the same argument layouts as the general graph.
+    // Setup replaces every active node before the graph can be launched.
+    const std::array placeholders{
+        &m_emptyNodeParamsDriver,
+        include_tb_crc ? &m_emptyNodeParamsDriver_48B : nullptr,
+        &m_emptyNodeParamsDriver_48B,
+        &m_emptyNodeParamsDriver_32B,
+        &m_emptyNodeParamsDriver,
+        &m_emptyNodeParamsDriver,
+    };
+
+    auto compact = std::make_unique<CompactGraph>();
+    CU_CHECK_EXCEPTION(cuGraphCreate(&compact->graph, 0));
+    const CUgraphNode* previous = nullptr;
+    for (size_t i = 0; i < placeholders.size(); ++i)
+    {
+        if (placeholders[i] != nullptr)
+        {
+            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&compact->nodes[i], compact->graph, previous,
+                                                  previous ? 1 : 0, placeholders[i]));
+            previous = &compact->nodes[i];
+        }
+    }
+#if CUDA_VERSION >= 12000
+    CU_CHECK_EXCEPTION(cuGraphInstantiate(&compact->exec, compact->graph, 0));
+#else
+    CU_CHECK_EXCEPTION(cuGraphInstantiate(&compact->exec, compact->graph, 0, 0, 0));
+#endif
+    return compact;
+}
+
+CUgraphExec PdschTx::updateCompactGraph()
+{
+    const auto& group = *dynamic_params->pCellGrpDynPrm;
+    // Use the general graph for the first Setup/Run so a later fallback can reuse it.
+    if (!m_compact_graphs_enabled || !m_general_graph_launched ||
+        num_cells != 1 || num_TBs != 1 || total_LDPC_kernel_configs != 1 ||
+        kernel_params[0].testModel != 0 || group.nCsiRsPrms != 0 || group.nPrecodingMatrices != 0 ||
+        (dynamic_params->procModeBmsk & PDSCH_PROC_MODE_SETUP_ONCE_FALLBACK) != 0)
+    {
+        return nullptr;
+    }
+
+    const CompactGraph& compact = *m_compact_graphs[cell_max_CBs > 1];
+    const std::array params{
+        &m_prepare_crc_encode_launch_cfg->m_kernelNodeParams,
+        &m_crc_encode_launch_cfg->m_kernelNodeParams[0],
+        &m_crc_encode_launch_cfg->m_kernelNodeParams[1],
+        &m_ldpc_encode_launch_cfg[0].m_kernelNodeParams,
+        &m_rate_matching_launch_cfg->m_kernelNodeParams[0],
+        &m_dmrs_launch_cfg->m_kernelNodeParams,
+    };
+    for (size_t i = 0; i < compact.nodes.size(); ++i)
+    {
+        if (compact.nodes[i] != nullptr)
+        {
+            const CUresult status = cuGraphExecKernelNodeSetParams(compact.exec, compact.nodes[i], params[i]);
+            if (status != CUDA_SUCCESS)
+            {
+                m_compact_graphs_enabled = false;
+                NVLOGW_FMT(NVLOG_PDSCH, "Using the general PDSCH graph after compact graph update failed: {}",
+                          static_cast<int>(status));
+                return nullptr;
+            }
+        }
+    }
+    return compact.exec;
+}
+#endif
 
 
 void PdschTx::disableLDPCNodesMultipleCells()
