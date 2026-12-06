@@ -17,32 +17,67 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(yaml-cpp REQUIRED)
 find_package(HDF5 REQUIRED COMPONENTS C)
 set(HIP_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/hip)
+find_path(FMT_INCLUDE_DIR NAMES fmt/format.h REQUIRED)
+find_path(GSL_LITE_INCLUDE_DIR NAMES gsl/gsl-lite.hpp REQUIRED)
 set(HIP_TREE ${CMAKE_CURRENT_BINARY_DIR}/hip_source)
-execute_process(COMMAND ${Python3_EXECUTABLE} ${HIP_ROOT}/prepare.py
-    --source ${CMAKE_CURRENT_SOURCE_DIR} --output ${HIP_TREE}
-    COMMAND_ERROR_IS_FATAL ANY)
-file(GLOB_RECURSE HIP_INPUTS
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h ${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cuh
-    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.h ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HIP_INPUTS} ${HIP_ROOT}/prepare.py)
+set(CUPHY_HIPIFY_TABLE "${CMAKE_HIP_COMPILER_ROCM_ROOT}/bin/hipify" CACHE FILEPATH
+    "DTK hipify script containing the CUDA-to-HIP mapping table")
+set(LUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/LUTS)
+file(MAKE_DIRECTORY "${LUT_DIR}")
+
+# Generate the source mirror from a single file list. Track additions and
+# removals in CMake and keep the original files as Ninja dependencies.
+set(HIP_SOURCE_PATTERNS)
+foreach(dir IN ITEMS src examples util nvlog test)
+    foreach(ext IN ITEMS cu cuh h hpp cpp c tpp)
+        list(APPEND HIP_SOURCE_PATTERNS "${CMAKE_CURRENT_SOURCE_DIR}/${dir}/*.${ext}")
+    endforeach()
+endforeach()
+file(GLOB_RECURSE HIP_INPUTS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+    CONFIGURE_DEPENDS ${HIP_SOURCE_PATTERNS})
+list(FILTER HIP_INPUTS EXCLUDE REGEX "(^|/)build[^/]*(/|$)")
+
+set(HIP_INPUT_LIST "${CMAKE_CURRENT_BINARY_DIR}/hip-inputs.txt")
+string(REPLACE ";" "\n" HIP_INPUT_LIST_CONTENT "${HIP_INPUTS}")
+file(GENERATE OUTPUT "${HIP_INPUT_LIST}" CONTENT "${HIP_INPUT_LIST_CONTENT}\n")
+
+set(HIP_INPUT_FILES ${HIP_INPUTS})
+list(TRANSFORM HIP_INPUT_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+set(HIP_GENERATED_FILES ${HIP_INPUTS})
+list(TRANSFORM HIP_GENERATED_FILES PREPEND "${HIP_TREE}/")
+set(HIP_INVENTORY "${HIP_TREE}/migration_inventory.json")
+add_custom_command(
+    OUTPUT "${HIP_INVENTORY}" "${HIP_TREE}/ldpc_reference.hpp"
+    BYPRODUCTS ${HIP_GENERATED_FILES}
+    COMMAND ${Python3_EXECUTABLE} "${HIP_ROOT}/prepare.py"
+        --source "${CMAKE_CURRENT_SOURCE_DIR}" --output "${HIP_TREE}"
+        --hipify "${CUPHY_HIPIFY_TABLE}" --input-list "${HIP_INPUT_LIST}"
+    DEPENDS ${HIP_INPUT_FILES} "${HIP_INPUT_LIST}" "${HIP_ROOT}/prepare.py" "${CUPHY_HIPIFY_TABLE}"
+    VERBATIM)
+
+set(HIP_FFT_TWIDDLES "${LUT_DIR}/cuphy_hip/fft_twiddles.hpp")
+add_custom_command(OUTPUT "${HIP_FFT_TWIDDLES}"
+    COMMAND ${Python3_EXECUTABLE} "${HIP_ROOT}/generate_fft_twiddles.py" --output "${HIP_FFT_TWIDDLES}"
+    DEPENDS "${HIP_ROOT}/generate_fft_twiddles.py"
+    VERBATIM)
+add_custom_target(cuphy_hip_sources DEPENDS "${HIP_INVENTORY}" "${HIP_FFT_TWIDDLES}")
 set(NVIPC_FMTLOG_ENABLE OFF)
 add_subdirectory(nvlog)
 add_library(cuphy_hip_build INTERFACE)
-file(GLOB HIP_COMPONENT_DIRS LIST_DIRECTORIES true ${HIP_TREE}/src/cuphy/*)
+add_dependencies(cuphy_hip_build cuphy_hip_sources)
+file(GLOB HIP_COMPONENT_DIRS LIST_DIRECTORIES true RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/cuphy/*")
 foreach(dir IN LISTS HIP_COMPONENT_DIRS)
-    if(IS_DIRECTORY ${dir})
-        target_include_directories(cuphy_hip_build INTERFACE ${dir})
+    if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/${dir}")
+        target_include_directories(cuphy_hip_build INTERFACE "${HIP_TREE}/${dir}")
     endif()
 endforeach()
 target_include_directories(cuphy_hip_build INTERFACE
     ${HIP_ROOT} ${HIP_TREE}/src/cuphy ${HIP_TREE}/examples/common
     ${HIP_TREE}/src/compression_decompression
     ${HIP_TREE}/util/aerial_utils ${HIP_TREE}/nvlog/include
-    ${CMAKE_CURRENT_BINARY_DIR}/LUTS)
+    ${CMAKE_CURRENT_BINARY_DIR}/LUTS
+    "${FMT_INCLUDE_DIR}" "${GSL_LITE_INCLUDE_DIR}" ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_build INTERFACE
     $<$<COMPILE_LANGUAGE:HIP>:-include${HIP_ROOT}/runtime.hpp;--gpu-max-threads-per-block=1024>)
 target_compile_definitions(cuphy_hip_build INTERFACE gsl_FEATURE_GSL_LITE_NAMESPACE=1)
@@ -53,8 +88,6 @@ target_link_libraries(aerial_utils_hip PUBLIC cuphy_hip_build)
 add_executable(cuphy_hip_gen_luts ${HIP_TREE}/src/cuphy/crc/gen_crc_LUTs.cpp)
 set_source_files_properties(${HIP_TREE}/src/cuphy/crc/gen_crc_LUTs.cpp PROPERTIES LANGUAGE HIP)
 target_link_libraries(cuphy_hip_gen_luts PRIVATE cuphy_hip_build)
-set(LUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/LUTS)
-file(MAKE_DIRECTORY ${LUT_DIR})
 set(LUT_FILES G_CRC_24_A_P_LUT.h G_CRC_24_B_P_LUT.h G_CRC_16_P_LUT.h GOLD_1_SEQ_LUT.h GOLD_2_32_P_LUT.h)
 list(TRANSFORM LUT_FILES PREPEND ${LUT_DIR}/)
 add_custom_command(OUTPUT ${LUT_FILES} COMMAND cuphy_hip_gen_luts ${LUT_DIR}
@@ -139,13 +172,17 @@ target_compile_definitions(cuphy_hip_components PRIVATE CUPHY_HIP_NO_TRT=1)
 # Build each active CUDA translation unit into real gfx936 device code. Keep
 # this separate from the runnable component library until its host-side
 # pipeline dependencies and integration vectors are ported as well.
-file(GLOB_RECURSE HIP_CORE_CUDA ${HIP_TREE}/src/cuphy/*.cu)
+set(HIP_CORE_CUDA ${HIP_INPUTS})
+list(FILTER HIP_CORE_CUDA INCLUDE REGEX "^src/cuphy/.*\\.cu$")
+list(TRANSFORM HIP_CORE_CUDA PREPEND "${HIP_TREE}/")
 list(FILTER HIP_CORE_CUDA EXCLUDE REGEX "/attic/|/ldpc_cubin_wrappers/|/ldpc2_global\\.cu$")
+# These translation units belong to the upstream standalone GoogleTest executables.
+list(REMOVE_ITEM HIP_CORE_CUDA
+    ${HIP_TREE}/src/cuphy/crc/crcTest.cu
+    ${HIP_TREE}/src/cuphy/crc/prepareCrcBuffersTest.cu)
 set_source_files_properties(${HIP_CORE_CUDA} PROPERTIES LANGUAGE HIP)
 add_library(cuphy_hip_core_objects OBJECT EXCLUDE_FROM_ALL ${HIP_CORE_CUDA})
 add_dependencies(cuphy_hip_core_objects cuphy_hip_luts cuphy_hip_pucch_luts)
-target_include_directories(cuphy_hip_core_objects PRIVATE
-    /usr/include/hdf5/serial /data/airui/ldpc_encode_demo/third_party)
 target_link_libraries(cuphy_hip_core_objects PRIVATE cuphy_hip_build aerial_utils_hip)
 target_compile_definitions(cuphy_hip_core_objects PRIVATE
     FMT_HEADER_ONLY=1 CUPHY_HIP_NO_TRT=1)
@@ -190,8 +227,7 @@ add_executable(cuphy_hip_pucch_rx_pipeline EXCLUDE_FROM_ALL
 set_source_files_properties(${HIP_TREE}/src/cuphy/cuphy.cpp PROPERTIES LANGUAGE HIP)
 target_include_directories(cuphy_hip_pucch_rx_pipeline PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_pucch_rx_pipeline PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_pucch_rx_pipeline PRIVATE FMT_HEADER_ONLY=1)
@@ -219,8 +255,7 @@ add_library(cuphy_hip_tv_host STATIC EXCLUDE_FROM_ALL
 set_source_files_properties(${HIP_TREE}/src/cuphy/cuphy.cpp PROPERTIES LANGUAGE HIP)
 target_include_directories(cuphy_hip_tv_host PUBLIC
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_tv_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_tv_host PRIVATE FMT_HEADER_ONLY=1)
@@ -238,8 +273,7 @@ function(add_cuphy_hip_tv_runner target example source)
         ${HIP_TREE}/src/cuphy_channels
         ${HIP_TREE}/src/cuphy_hdf5
         ${HIP_TREE}/src/cuphy_pusch
-        ${HDF5_INCLUDE_DIRS}
-        /data/airui/ldpc_encode_demo/third_party)
+        ${HDF5_INCLUDE_DIRS})
     target_compile_options(${target} PRIVATE
         -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
     target_compile_definitions(${target} PRIVATE FMT_HEADER_ONLY=1)
@@ -255,8 +289,7 @@ add_library(cuphy_hip_tv_datasets OBJECT EXCLUDE_FROM_ALL
     ${HIP_TREE}/examples/common/datasets.cpp)
 target_include_directories(cuphy_hip_tv_datasets PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_tv_datasets PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_tv_datasets PRIVATE FMT_HEADER_ONLY=1)
@@ -295,8 +328,7 @@ add_library(cuphy_hip_pusch_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/pusch_rx.cpp)
 target_include_directories(cuphy_hip_pusch_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_pusch_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_pusch_host PRIVATE FMT_HEADER_ONLY=1)
@@ -309,8 +341,7 @@ add_library(cuphy_hip_pusch_host_multistream STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/pusch_rx.cpp)
 target_include_directories(cuphy_hip_pusch_host_multistream PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_pusch_host_multistream PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_pusch_host_multistream PRIVATE
@@ -336,8 +367,7 @@ add_library(cuphy_hip_bfw_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/bfw_tx.cpp)
 target_include_directories(cuphy_hip_bfw_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_bfw_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_bfw_host PRIVATE
@@ -354,8 +384,7 @@ add_library(cuphy_hip_srs_rx_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/srs_rx.cpp)
 target_include_directories(cuphy_hip_srs_rx_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_srs_rx_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_srs_rx_host PRIVATE FMT_HEADER_ONLY=1)
@@ -371,8 +400,7 @@ add_library(cuphy_hip_csirs_rx_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/csirs_rx.cpp)
 target_include_directories(cuphy_hip_csirs_rx_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_csirs_rx_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_csirs_rx_host PRIVATE FMT_HEADER_ONLY=1)
@@ -387,8 +415,7 @@ add_library(cuphy_hip_prach_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/prach_rx.cpp)
 target_include_directories(cuphy_hip_prach_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_prach_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_prach_host PRIVATE FMT_HEADER_ONLY=1)
@@ -405,8 +432,7 @@ add_library(cuphy_hip_dl_channel_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/ssb_tx.cpp)
 target_include_directories(cuphy_hip_dl_channel_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_dl_channel_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_dl_channel_host PRIVATE FMT_HEADER_ONLY=1)
@@ -427,8 +453,7 @@ add_library(cuphy_hip_pdsch_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/pdsch_tx.cpp)
 target_include_directories(cuphy_hip_pdsch_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_pdsch_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_pdsch_host PRIVATE
@@ -491,8 +516,7 @@ add_library(cuphy_hip_srs_tx_host STATIC EXCLUDE_FROM_ALL
     ${HIP_TREE}/src/cuphy_channels/srs_tx.cpp)
 target_include_directories(cuphy_hip_srs_tx_host PRIVATE
     ${HIP_TREE}/examples/common ${HIP_TREE}/src/cuphy_channels
-    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS}
-    /data/airui/ldpc_encode_demo/third_party)
+    ${HIP_TREE}/src/cuphy_hdf5 ${HDF5_INCLUDE_DIRS})
 target_compile_options(cuphy_hip_srs_tx_host PRIVATE
     -include${HIP_ROOT}/runtime.hpp -ffunction-sections -fdata-sections)
 target_compile_definitions(cuphy_hip_srs_tx_host PRIVATE FMT_HEADER_ONLY=1)

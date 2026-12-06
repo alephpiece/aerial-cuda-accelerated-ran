@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Regenerate FP32 radix-2 FFT coefficients (requires the host C libm)."""
+import argparse
 import ctypes
 import math
 from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--output', type=Path, default=Path(__file__).with_name('fft_twiddles.hpp'))
+output = parser.parse_args().output
 
 libm = ctypes.CDLL("libm.so.6")
 for name in ("cosf", "sinf"):
@@ -18,4 +23,5 @@ for index in range(512):
     angle = ctypes.c_float(tau * index / 1024).value
     lines.append(f"    {{{libm.cosf(angle).hex()}f, {libm.sinf(angle).hex()}f}},")
 lines.append("};")
-Path(__file__).with_name("fft_twiddles.hpp").write_text("\n".join(lines) + "\n")
+output.parent.mkdir(parents=True, exist_ok=True)
+output.write_text("\n".join(lines) + "\n")

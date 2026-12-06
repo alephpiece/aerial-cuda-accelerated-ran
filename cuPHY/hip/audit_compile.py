@@ -20,6 +20,10 @@ def main():
                    help='core excludes archived and NVIDIA cubin wrapper sources')
     a = p.parse_args()
     build = a.build.resolve()
+    tree = build / 'hip_source'
+    inventory = tree / 'migration_inventory.json'
+    if not inventory.is_file():
+        p.error('HIP source mirror is missing. Build cuphy_hip_sources first.')
     commands = json.loads((build / 'compile_commands.json').read_text())
     base = next(x for x in commands if x['file'].endswith('/modulation_mapper.cu'))
     args = shlex.split(base['command'])
@@ -32,11 +36,10 @@ def main():
             skip = True
         elif v not in {'-c', base['file']}:
             flags.append(v)
-    flags += ['-fsyntax-only', '-ferror-limit=6', '-Wno-unknown-pragmas',
-              '-I/usr/include/hdf5/serial', '-I'+str(build / 'LUTS'),
-              '-I/data/airui/ldpc_encode_demo/third_party']
-    tree = build / 'hip_source'
-    sources = sorted(tree.rglob('*.cu'))
+    flags += ['-fsyntax-only', '-ferror-limit=6', '-Wno-unknown-pragmas']
+    sources = sorted(tree / entry['file']
+                     for entry in json.loads(inventory.read_text())['files']
+                     if entry['file'].endswith('.cu'))
     if a.scope == 'core':
         sources = [f for f in sources if f.is_relative_to(tree / 'src/cuphy')
                    and '/attic/' not in str(f) and '/ldpc_cubin_wrappers/' not in str(f)

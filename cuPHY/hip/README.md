@@ -18,9 +18,16 @@ cmake --build build_bw100 --target cuphy_hip_core_archive -j2
 cmake --build build_bw100 --target cuphy_hip_pucch_rx_pipeline -j2
 ```
 
+The build creates `hip_source/` and the FFT table under `LUTS/` automatically.
+Use `cmake --build build_bw100 --target cuphy_hip_sources` to refresh these
+files without compiling. Ninja tracks the generator scripts, hipify table and
+original source files. A reconfigured source list removes retired files from
+the mirror. The syntax audit may still inspect translated files outside the
+production archive.
+
 The default build produces `libcuphy_hip_components.a` and
 `cuphy_hip_validation`. The separate `cuphy_hip_core_objects` target generates
-real gfx936 code for all 62 active cuPHY CUDA translation units; the
+gfx936 device code for the production CUDA translation units; the
 `cuphy_hip_core_archive` target packages those objects into a static library.
 Runnable targets cover PUCCH, PUSCH, PDSCH, PRACH, SRS, BFC, PDCCH, SSB,
 CSI-RS, and the component examples used by `examplesTotal_TV`. The syntax audit excludes historical

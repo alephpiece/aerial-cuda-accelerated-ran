@@ -218,6 +218,19 @@ def prepare_case(case, root, logs):
 
 
 def execute(cmd, work, log, env, timeout):
+    def stop(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3)
+        except ProcessLookupError:
+            proc.wait()
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+
     start = time.monotonic()
     timed_out = False
     with log.open('w') as f:
@@ -227,13 +240,11 @@ def execute(cmd, work, log, env, timeout):
             rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+            stop(proc)
             rc = 124
+        except BaseException:
+            stop(proc)
+            raise
     return rc, time.monotonic() - start, timed_out, log.read_text(errors='replace')
 
 
@@ -380,11 +391,11 @@ def refresh_results(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--reference', type=Path, default=Path('/data/airui/A100X-examples-benchmark-result.txt'))
+    p.add_argument('--reference', type=Path, default=Path('/root/cuPHY-BW100-20261022/A100X-examples-benchmark-result.txt'))
     p.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument('--device', type=int, default=1)
-    p.add_argument('--output', type=Path, default=Path('/data/airui/BW100-examples-benchmark-result.txt'))
-    p.add_argument('--logs', type=Path, default=Path('/data/airui/BW100-cuphy-example-logs-20261019-final'))
+    p.add_argument('--output', type=Path, default=Path('/root/cuPHY-BW100-20261022/BW100-examples-benchmark-result.txt'))
+    p.add_argument('--logs', type=Path, default=Path('/root/cuPHY-BW100-20261022/BW100-cuphy-example-logs-20261019-final'))
     p.add_argument('--timeout', type=int, default=120)
     p.add_argument('--refresh-only', action='store_true', help='Reassess saved actual logs without running GPU work')
     args = p.parse_args()

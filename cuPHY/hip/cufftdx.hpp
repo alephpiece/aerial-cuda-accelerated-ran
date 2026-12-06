@@ -1,7 +1,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <type_traits>
-#include "fft_twiddles.hpp"
+#include <cuphy_hip/fft_twiddles.hpp>
 
 // cuFFTDx descriptor and in-place block C2C FFT compatibility for HIP.
 namespace cufftdx {

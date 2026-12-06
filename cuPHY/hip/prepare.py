@@ -29,6 +29,7 @@ def main():
     p.add_argument('--source', type=pathlib.Path, required=True)
     p.add_argument('--output', type=pathlib.Path, required=True)
     p.add_argument('--hipify', type=pathlib.Path, default=pathlib.Path('/opt/dtk/bin/hipify'))
+    p.add_argument('--input-list', type=pathlib.Path, help='Relative source paths from CMake')
     a = p.parse_args()
     source, output = a.source.resolve(), a.output.resolve()
     if output == source or output in source.parents:
@@ -50,6 +51,8 @@ def main():
         if re.fullmatch(r'CUDA_[RC]_\d+[FIU]', name):
             names[name] = name.replace('CUDA_', 'HIP_')
     headers['cuda_fp16.hpp'] = 'hip/hip_fp16.h'
+    # The handoff used gsl-lite 0.x defaults with the gsl_lite namespace.
+    headers['gsl-lite/gsl-lite.hpp'] = 'gsl/gsl-lite.hpp'
     headers['device_launch_parameters.h'] = 'hip/hip_runtime.h'
     # DTK 25.10 ships a reduce.h whose relative include is broken.  Keep the
     # CUDA include spelling so our HIP_ROOT compatibility header is selected.
@@ -74,7 +77,16 @@ def main():
     report = {'architecture': 'gfx936', 'wavefront': 64,
               'notice': 'Source transformation is not compilation or correctness validation.',
               'hipify_sha256': hashlib.sha256(a.hipify.read_bytes()).hexdigest(), 'files': []}
-    for f in sorted(source.rglob('*')):
+    inventory = output / 'migration_inventory.json'
+    previous = (json.loads(inventory.read_text())['files'] if inventory.exists() else [])
+    if a.input_list:
+        paths = [pathlib.Path(path) for path in a.input_list.read_text().splitlines() if path]
+        if any(path.is_absolute() or '..' in path.parts for path in paths):
+            p.error('input paths must be relative to the source tree')
+        inputs = [source / path for path in paths]
+    else:
+        inputs = sorted(source.rglob('*'))
+    for f in inputs:
         if not f.is_file() or output == f or output in f.parents:
             continue
         rel = f.relative_to(source)
@@ -96,7 +108,6 @@ def main():
             'remaining_cuda_symbols': sorted(set(re.findall(r'\b(?:cuda[A-Z]\w*|CU_[A-Z_]\w*|CUDA_[A-Z_]\w*)\b', translated))),
             'validation': 'not_validated'})
     output.mkdir(parents=True, exist_ok=True)
-    (output / 'migration_inventory.json').write_text(json.dumps(report, indent=2) + '\n')
     # Independent host parity-check tables, extracted from the upstream base
     # graph definitions. Validation computes H*c, not the encoder algorithm.
     ldpc = (source / 'src/cuphy/error_correction/nrLDPC.cuh').read_text()
@@ -116,6 +127,15 @@ def main():
     ref_text = '\n'.join(reference) + '\n'
     if not ref_file.exists() or ref_file.read_text() != ref_text:
         ref_file.write_text(ref_text)
+    # Delete only paths owned by the previous translation. The inventory is
+    # written last so an interrupted run can retry the cleanup.
+    current = {entry['file'] for entry in report['files']}
+    for entry in previous:
+        if entry['file'] not in current:
+            stale = output / entry['file']
+            if stale.resolve().is_relative_to(output) and stale != output:
+                stale.unlink(missing_ok=True)
+    inventory.write_text(json.dumps(report, indent=2) + '\n')
     print(f'Prepared {len(report["files"])} source/header files in {output}')
 
 
