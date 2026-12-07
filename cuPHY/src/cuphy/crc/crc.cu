@@ -548,6 +548,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     desc.d_codeBlocks           = d_codeBlocks;
     desc.d_tbPrmsArray          = d_tbPrmsArray;
     desc.reverseBytes           = (reverseBytes == 1);
+    desc.codeBlocksOnly         = (codeBlocksOnly != 0);
 
     // Optional descriptor copy to GPU memory
     // When running as part of a pipeline, it's better to do a single copy of all descriptors in the pipeline,

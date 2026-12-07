@@ -551,7 +551,6 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     switch (z)
     {
         PDSCH_FUSED_Z(256)
-        PDSCH_FUSED_Z(288)
         PDSCH_FUSED_Z(320)
         PDSCH_FUSED_Z(352)
         PDSCH_FUSED_Z(384)
