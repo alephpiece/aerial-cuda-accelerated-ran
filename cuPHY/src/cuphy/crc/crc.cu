@@ -627,10 +627,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     crcEncodeLaunchConfig->m_kernelNodeParams[1].gridDimX  = gCBSize.x;
     crcEncodeLaunchConfig->m_kernelNodeParams[1].gridDimY  = gCBSize.y;
     crcEncodeLaunchConfig->m_kernelNodeParams[1].gridDimZ  = gCBSize.z;
-    // Shared memory will contain two copies a of a code block with one that might not start at a 32-bit boundary, so 2 extra words are needed to store head and tail fragments
-    //crcEncodeLaunchConfig->m_kernelNodeParams[1].sharedMemBytes = (crc::MAX_WORDS_PER_CODE_BLOCK + (crc::MAX_WORDS_PER_CODE_BLOCK + 2)) * sizeof(uint32_t);
-    //Also add blockSize / WARP_SIZE elements to avoid syncthreads before xorReductionWarpShared.
-    crcEncodeLaunchConfig->m_kernelNodeParams[1].sharedMemBytes = (crc::MAX_WORDS_PER_CODE_BLOCK + (crc::MAX_WORDS_PER_CODE_BLOCK + 2) + (blockSize / crc::WARP_SIZE)) * sizeof(uint32_t);
+    crcEncodeLaunchConfig->m_kernelNodeParams[1].sharedMemBytes = crc::pdschCodeBlockCrcSharedBytes(blockSize);
 
     return CUPHY_STATUS_SUCCESS;
 }

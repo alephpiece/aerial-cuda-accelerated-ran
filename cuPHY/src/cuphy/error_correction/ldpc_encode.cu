@@ -582,7 +582,7 @@ bool setupPdschCrcLdpcTrial(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     args[2] = dmrs ? dmrs->m_kernelNodeParams.kernelParams[0] : &no_dmrs;
     node = ld;
     node.func = kernel;
-    node.sharedMemBytes = std::max(cb.sharedMemBytes, ld.sharedMemBytes);
+    node.sharedMemBytes = std::max(crc::pdschCodeBlockCrcSharedBytes(ld.blockDimX), ld.sharedMemBytes);
     node.kernelParams = args;
     if (dmrs)
         node.gridDimX += dmrs->m_kernelNodeParams.gridDimX;

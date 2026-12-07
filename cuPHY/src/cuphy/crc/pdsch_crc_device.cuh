@@ -31,6 +31,14 @@
 
 namespace crc
 {
+// Space for aligned code block data, the original words, and head/tail fragments.
+constexpr unsigned PDSCH_CB_CRC_REDUCTION_OFFSET = 2 * MAX_WORDS_PER_CODE_BLOCK + 2;
+
+constexpr unsigned pdschCodeBlockCrcSharedBytes(unsigned threads)
+{
+    return (PDSCH_CB_CRC_REDUCTION_OFFSET + threads / WARP_SIZE) * sizeof(uint32_t);
+}
+
 __device__ inline uint32_t pdschCrcWord(uint32_t data, uint32_t lut[4][256])
 {
     return lut[3][static_cast<uint8_t>(data)] ^ lut[2][static_cast<uint8_t>(data >> 8)] ^
@@ -387,10 +395,7 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
         tid += blockDim.x;
     }
 
-    //__syncthreads();
-
-    //crc = xorReductionWarpShared<uint32_t>(crc, shmemBuf);
-    crc = xorReductionWarpShared<uint32_t>(crc, &shmemBuf[2 * MAX_WORDS_PER_CODE_BLOCK + 2]);
+    crc = xorReductionWarpShared<uint32_t>(crc, shmemBuf + PDSCH_CB_CRC_REDUCTION_OFFSET);
 
     // zero pad TB up to bytesize divsible by 4
     if(threadIdx.x == 0)
