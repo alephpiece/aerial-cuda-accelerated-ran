@@ -298,10 +298,10 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPdschDmrs(cuphyPdschDmrsLaunchConfig_t pdsch
 
     pdschDmrsLaunchConfig->m_desc = static_cast<pdschDmrsDescr_t*>(gpu_desc);
 
-    const uint32_t threads = 256; //FIXME need to update shared mem. size per group accordingly
+    constexpr int threads = pdsch_device::DMRS_TILE_THREADS;
     int max_Rbs = 273; // FIXME potentially adjust based on numerology
     int max_Nf = max_Rbs * CUPHY_N_TONES_PER_PRB;
-    int re_blocks_x = div_round_up(max_Nf / 2, (int) threads);
+    int re_blocks_x = div_round_up(max_Nf / 2, threads);
 
     // Always update the DMRS kernel function, as the presence of precoding for the cells in a cell group
     // can change throughout the cuPHY PDSCH object's lifetime.

@@ -30,6 +30,8 @@ namespace pdsch_device
 {
 using namespace cuphy_i;
 
+constexpr int DMRS_TILE_THREADS = 256;
+
 template<bool enablePrecoding, typename Tcomplex, typename Tscalar=typename scalar_from_complex<Tcomplex>::type>
 __device__ __forceinline__ void pdschDmrsTile(const pdschDmrsDescr_t* p_desc, int TB_id, int tile)
 {
@@ -47,11 +49,10 @@ __device__ __forceinline__ void pdschDmrsTile(const pdschDmrsDescr_t* p_desc, in
     __builtin_assume((num_dmrs_symbols > 0) && (num_dmrs_symbols <= 4));
 
     Tscalar positive_scramble_seq = 0.707106781186547f * params[TB_id].beta_dmrs;
-    __shared__ uint32_t shmem_gold_seqs[64];  // overprovisioned. Should be > (blockDim.x * 2 / 32) * 4; // Last * 4 is due to max four DMRS symbols (might be superfluous)
-
-    // Compute (blockDim.x / 32) gold_seq. elements per block; each gold32 call computes 32 bits
-    __builtin_assume(blockDim.x >= 256);
-    const int gold_elements_one_dmrs = 256 >> 4; //blockDim.x >> 4; // blockDim.x * 2 / 32; Multiplied by 2 because each thread will read 2 bits
+    // Each tile thread reads two Gold sequence bits per DMRS symbol.
+    constexpr int gold_elements_one_dmrs = DMRS_TILE_THREADS / 16;
+    __shared__ uint32_t shmem_gold_seqs[4 * gold_elements_one_dmrs];
+    __builtin_assume(blockDim.x >= DMRS_TILE_THREADS);
 
     // Reminder: according to the spec (Table 7.4.1.1.2-4 in 38.211) only addln DMRS positions 0 or 1 exist for double symbol DMRS, so
     // max 4 DMRS symbols are possible.
@@ -65,7 +66,7 @@ __device__ __forceinline__ void pdschDmrsTile(const pdschDmrsDescr_t* p_desc, in
 
     for (int i = threadIdx.x; i < num_dmrs_symbols * gold_elements_one_dmrs; i += blockDim.x) {
 
-        int dmrs_symbol = i >> 4; // As gold_elements_one_dmrs is 16 for block size of 256.
+        int dmrs_symbol = i / gold_elements_one_dmrs;
         int offset = i - dmrs_symbol * gold_elements_one_dmrs;
         uint32_t gold_index = tile * gold_elements_one_dmrs + offset; // Indexing not affected by # dmrs symbols, just the seed is.
 
@@ -77,8 +78,8 @@ __device__ __forceinline__ void pdschDmrsTile(const pdschDmrsDescr_t* p_desc, in
     __syncthreads();
 
     // Build scrambling sequence
-    if (threadIdx.x >= 256) return;
-    int tid_x = threadIdx.x + tile * 256;
+    if (threadIdx.x >= DMRS_TILE_THREADS) return;
+    int tid_x = threadIdx.x + tile * DMRS_TILE_THREADS;
     uint16_t start_Rb = params[TB_id].start_Rb;
 
     //Every thread will read the value from dmrs_addr

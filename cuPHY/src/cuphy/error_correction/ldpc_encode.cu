@@ -275,6 +275,7 @@ template<uint32_t Z>
 __device__ void multiply_info_parallel_edges(int bg, uint32_t kb, const uint32_t* input,
                                                uint32_t* output, uint32_t rows)
 {
+    static_assert(Z % 32 == 0, "Parallel edge encoding requires whole 32-bit words");
     constexpr unsigned word_count = Z / 32;
     constexpr unsigned word_group = Z > 256 ? 16 : 8;
     const unsigned wave_size = warpSize;
@@ -561,6 +562,7 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
         return false;
 
     constexpr unsigned threads = 512;
+    static_assert(threads >= pdsch_device::DMRS_TILE_THREADS);
     args[0] = &raw_crc;
     args[1] = ld.kernelParams[0];
     args[2] = dmrs_node.kernelParams[0];
