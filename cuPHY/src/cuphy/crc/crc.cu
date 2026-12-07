@@ -16,19 +16,14 @@
  */
 
 #include <cuda_runtime.h>
+#include <cstdlib>
 #include <stdio.h>
 #include <vector>
-#include "G_CRC_16_P_LUT.h"
-#include "G_CRC_24_A_P_LUT.h"
-#include "G_CRC_24_B_P_LUT.h"
-#include "crc.cuh"
-#include "crc.hpp"
 #include "cuphy.h"
 #include "cuphy.hpp"
 #include "cuphy_internal.h"
-#include "CRC_256_LUTS.h"
 #include "crc_decode.hpp"
-#include "crc_encode.hpp"
+#include "pdsch_crc_device.cuh"
 #define _WITH_LARGE_RADIX_TABLE_ 0
 
 #include <cooperative_groups.h>
@@ -364,257 +359,12 @@ cuphyStatus_t launch(
 // KERNEL computing CRC of Code Blocks and assembling the Transport Block
 __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
-    uint32_t*          outputCBCRCs = desc.d_cbCRCs;
-    const PdschPerTbParams* tbPrmsArray  = desc.d_tbPrmsArray;
-    bool               reverseBytes = desc.reverseBytes;
-    uint32_t*          tbCRCs       = desc.d_tbCRCs;
-
-    // exit if blockIdx.x is less than number of code blocks for current transport block or for TBs whose cells are in testing mode
-    uint32_t codeBlockIdx = blockIdx.x + tbPrmsArray[blockIdx.y].firstCodeBlockIndex;
-    if((blockIdx.x >= tbPrmsArray[blockIdx.y].num_CBs) || (tbPrmsArray[blockIdx.y].testModel != 0))
-        return;
-
-    // Shared memory for CRC xor-based reduction of partial results
     extern __shared__ uint32_t shmemBuf[];
-
-    const uint8_t* __restrict__ d_inputTransportBlocks = (uint8_t*)desc.d_inputTransportBlocks;
-    uint8_t* d_codeBlocks                              = desc.d_codeBlocks;
-
-    int TB_id = blockIdx.y;
-    int CB_id = blockIdx.x;
-
-    uint32_t total_src_tb_offset = (TB_id == 0) ? 0 : tbPrmsArray[TB_id-1].cumulativeTbSizePadding;
-
-    __shared__ uint32_t sh_total_dst_tb_offset;
-    __shared__ uint32_t sh_nCodeBlocksSum;
-
-    if(threadIdx.x == 0)
-    {
-        sh_total_dst_tb_offset = 0;
-        sh_nCodeBlocksSum = 0;
-    }
-    __syncthreads();
-
-    for(int i = threadIdx.x; i < TB_id; i+= blockDim.x)
-    {
-        // round up K so it's 32-bit aligned; offset is still in bytes
-        atomicAdd(&sh_total_dst_tb_offset, (((tbPrmsArray[i].K + 31) >> 5) * sizeof(uint32_t) * tbPrmsArray[i].num_CBs));
-    }
-    __syncthreads();
-
-    uint32_t per_CB_CRC_byte_size    = (tbPrmsArray[TB_id].num_CBs == 1) ? 0 : 3;
-    //total_CB_data_byte_size has to by divisible by 4, as LDPC encode expects each CB to be 32-bit aligned.
-    uint32_t total_CB_data_byte_size = sizeof(uint32_t) * ((tbPrmsArray[TB_id].K + 31) >> 5); // round up if K (in bits) not evenly divisible by 32, thus +31, i.e., 32-1
-    // CB_data_byte_size is K - F but rounded up to nearest byte. It's valid data + padding copied from the input.
-    uint32_t CB_data_byte_size       = ((tbPrmsArray[TB_id].K - tbPrmsArray[TB_id].F + 7) >> 3) - per_CB_CRC_byte_size; // + 7 is to round up if not evenly divisible by 8
-    uint32_t CB_data_word_size       = (CB_data_byte_size - (CB_id == tbPrmsArray[TB_id].num_CBs - 1) * per_CB_CRC_byte_size + 4 - 1) / 4 + (CB_id > 0) * (((CB_id * CB_data_byte_size) % 4) > 0);
-    uint32_t extra_padding           = total_CB_data_byte_size - CB_data_byte_size - per_CB_CRC_byte_size;
-
-    /*if ((threadIdx.x == 0) && (blockIdx.x == 0))
-        printf("TB %d, K %d, F %d, CB_data_byte_size %d, CB_data_word_size %d,  total_CB_data_byte_size %d, extra_padding %d\n",
-                TB_id, tbPrmsArray[TB_id].K, tbPrmsArray[TB_id].F, CB_data_byte_size, CB_data_word_size, total_CB_data_byte_size, extra_padding);*/
-
-    const uint8_t*  shmem_CB_input_bytes = (uint8_t*)(shmemBuf + crc::MAX_WORDS_PER_CODE_BLOCK) + ((CB_id * CB_data_byte_size) % 4);
-    const uint32_t* CB_input_words       = (((uint32_t*)(d_inputTransportBlocks)) + (total_src_tb_offset + CB_id * CB_data_byte_size) / 4);
-    uint8_t*        CB_output_bytes      = d_codeBlocks + sh_total_dst_tb_offset + CB_id * total_CB_data_byte_size;
-
-    uint32_t crcPolyBitSize        = (tbPrmsArray[blockIdx.y].K - tbPrmsArray[blockIdx.y].F) > (MAX_SMALL_A_BITS + SMALL_L_BITS) || tbPrmsArray[blockIdx.y].num_CBs > 1 ? LARGE_L_BITS : SMALL_L_BITS;
-    uint32_t codeBlockDataByteSize = (tbPrmsArray[blockIdx.y].K - tbPrmsArray[blockIdx.y].F - crcPolyBitSize + 8 - 1) >> 3;
-    int      tid                   = threadIdx.x;
-    uint32_t size                  = tbPrmsArray[blockIdx.y].K - tbPrmsArray[blockIdx.y].F; // pad to 32-bit boundary
-    uint32_t cbShiftBits           = (32 - (size % 32)) % 32;
-    uint32_t totalSize             = (tbPrmsArray[blockIdx.y].K + 32 - 1) / 32; // padded size including filler bits
-    size                           = (size + cbShiftBits) >> 5;
-    uint32_t cbShiftBytes          = cbShiftBits >> 3;
-
-    uint8_t* dataBytes = reinterpret_cast<uint8_t*>(shmemBuf);
-
-    // base addresses for transport block and code block for block y
-    uint32_t cbBase         = 0;
-    for(int i = threadIdx.x + 1; i <= blockIdx.y; i+=blockDim.x)
-    {
-        // cbBase is used to assemble final codeblocks
-        // so the filler bits must be included
-        // also needs to be padded to 32-bit boundary
-        atomicAdd(&sh_nCodeBlocksSum, tbPrmsArray[i - 1].num_CBs);
-    }
-    //__syncthreads();
-    cbBase += codeBlockIdx * totalSize;
-
-    // 1) Compute CRCs of code blocks; assume size of code block data + crc +
-    // right zero padding (in bytes) bytes is divisible by 4. Also Assemble
-    // Transport Block
-    uint32_t inVal = 0;
-    uint32_t crc   = 0;
-
-    uint8_t* tbCRCBytes = reinterpret_cast<uint8_t*>(tbCRCs);
-
-#if((__CUDACC_VER_MAJOR__ >= 12) || (__CUDACC_VER_MAJOR__ == 11 && (__CUDACC_VER_MINOR__ >= 1)))
-    auto group = cg::this_thread_block();
-    cg::memcpy_async(group, shmemBuf + MAX_WORDS_PER_CODE_BLOCK, CB_input_words, sizeof(uint32_t) * CB_data_word_size);
-    cg::wait(group);
-#else
-    for(int i = threadIdx.x; i < CB_data_word_size; i += blockDim.x)
-    {
-        shmemBuf[MAX_WORDS_PER_CODE_BLOCK + i] = CB_input_words[i];
-    }
-    __syncthreads();
-#endif
-
-    for(int i = threadIdx.x; i < CB_data_byte_size; i += blockDim.x)
-    {
-        uint8_t byte;
-
-        if((CB_id == (tbPrmsArray[TB_id].num_CBs - 1)) && tbPrmsArray[TB_id].num_CBs > 1 && i >= CB_data_byte_size - per_CB_CRC_byte_size) // last CB, read TB CRC
-        {
-            byte = tbCRCBytes[TB_id * sizeof(uint32_t) + (i - (CB_data_byte_size - per_CB_CRC_byte_size))];
-        }
-        else
-            byte = shmem_CB_input_bytes[i];
-        CB_output_bytes[i]          = byte;
-        dataBytes[i + cbShiftBytes] = byte;
-        //if(i < (((tbPrmsArray[TB_id]. F + 7)>> 3))) // number of filler bits may not be evenly divisible by 8; round up
-        if(i < extra_padding)  // number of filler bits may not be evenly divisible by 8; round up
-            CB_output_bytes[CB_data_byte_size + per_CB_CRC_byte_size + i] = 0x0;
-        if(i < (per_CB_CRC_byte_size))
-            dataBytes[i + cbShiftBytes + CB_data_byte_size] = 0x0;
-        /*if ((threadIdx.x == 0) && (blockIdx.x == 0)) {
-            printf("TB %d, CB_data_byte_size %d (copying input), per_CB_CRC_byte_size %d, filler bits in bytes [%d, %d)\n",
-                   TB_id, CB_data_byte_size, per_CB_CRC_byte_size, CB_data_byte_size + per_CB_CRC_byte_size, CB_data_byte_size + per_CB_CRC_byte_size+ min(extra_padding, CB_data_byte_size));
-          }*/
-    }
-
-    /* It is possible that CB_data_byte_size < extra_padding, so not all padding was added above
-       In the for-loop above, the max value of i can be CB_data_byte_size -1. When CB_data_byte_size < extra_padding, then
-       at most CB_data_byte_size bytes out of the extra_padding bytes added in that loop.
-       Padding in the loop is added up to and just before this position
-       CB_output_bytes[CB_data_byte_size + per_CB_CRC_byte_size + (extra_padding > CB_data_byte_size) ?  CB_data_byte_size : extra_padding]
-
-       The if-statement below is only executed if extra_padding > CB_data_byte_size and adds the leftover padding starting at the  index mentioned above.
-       The extra CB_data_byte_size (2 multiplier below) is to account for the fact that CB_data_byte_size of padding was already added in the for loop.
-
-       PDSCH TV 3303 is an example of a case where this is relevant. TB 0 has K=70, F=30, CB_data_byte_size = function of K - F is 5B;
-       total_CB_data_byte_size 12 (K rounded up so it's divisible by 32 is 96bits = 12B). extra padding=7B which is greater than CB_data_byte_size.
-       The first 5B of extra_padding from [5 to 10) will be added in the for loop. The remaining 2B at [10, 12) will be added via the following if statement.
-    */
-    int leftover_padding = extra_padding - CB_data_byte_size;
-    if((leftover_padding > 0) && (threadIdx.x < leftover_padding)) {
-        CB_output_bytes[2*CB_data_byte_size + per_CB_CRC_byte_size + threadIdx.x] = 0x0; // the extra CB_data_byte_size is the padding covered in the prev. for-loop
-    /*  if ((threadIdx.x == 0) && (blockIdx.x == 0))
-           printf("TB %d, leftover_padding %d writing to bytes [%d, %d)\n",
-                 TB_id, leftover_padding, 2*CB_data_byte_size + per_CB_CRC_byte_size,
-                 2*CB_data_byte_size + per_CB_CRC_byte_size+ leftover_padding);*/
-    }
-    if(threadIdx.x < cbShiftBytes)
-    {
-        dataBytes[threadIdx.x] = 0x0;
-    }
-    __syncthreads();
-
-    while(tid < size)
-    {
-        // CRC "map"
-
-        // inVal = inputCodeBlocks[tbBase + cbBase + tid];
-        // CRC "map"
-        inVal = shmemBuf[tid];
-
-        if(reverseBytes)
-        {
-            inVal = __brev(inVal);
-            inVal = swap<32>(inVal);
-        }
-
-        // If transport block is small (single code block) compute CRC using TB polynomial and skip TB CRC computation in next kernel
-        if(tbPrmsArray[blockIdx.y].num_CBs <= 1)
-        {
-            // for TBs of size less than 3824 bits use 16-bit CRC
-            if(codeBlockDataByteSize <= MAX_SMALL_A_BYTES)
-            {
-                int offset = G_CRC_16_P_LUT_SIZE - size + tid;
-
-                uint32_t tabVal;
-                if(tid == size - 1)
-                {
-                    inVal <<= 16;
-                    tabVal = 1;
-                }
-                else
-                    tabVal = G_CRC_16_P_LUT[offset + 1];
-                crc ^= mulModCRCPolyLUT<uint16_t, 16>(inVal,
-                                                      tabVal,
-                                                      G_CRC_16_256_LUT,
-                                                      *POLY_16);
-            }
-            else
-            {
-                int offset = (G_CRC_24_A_P_LUT_SIZE)-size + tid;
-
-                uint32_t tabVal;
-                if(tid == size - 1)
-                {
-                    inVal <<= 24;
-                    tabVal = 1;
-                }
-                else
-                    tabVal = G_CRC_24_A_P_LUT[offset + 1];
-
-                crc ^= mulModCRCPolyLUT<uint32_t, 24>(inVal,
-                                                      tabVal,
-                                                      G_CRC_24_A_256_LUT,
-                                                      *POLY_A);
-            }
-        }
-        else
-        {
-            int offset = G_CRC_24_B_P_LUT_SIZE - size + tid;
-
-            uint32_t tabVal;
-            if(tid == size - 1)
-            {
-                inVal <<= 24;
-                tabVal = 1;
-            }
-            else
-                tabVal = G_CRC_24_B_P_LUT[offset + 1];
-
-            crc ^= mulModCRCPolyLUT<uint32_t, 24>(inVal,
-                                                  tabVal,
-                                                  G_CRC_24_B_256_LUT,
-                                                  *POLY_B);
-        }
-
-        tid += blockDim.x;
-    }
-
-    //__syncthreads();
-
-    //crc = xorReductionWarpShared<uint32_t>(crc, shmemBuf);
-    crc = xorReductionWarpShared<uint32_t>(crc, &shmemBuf[2 * MAX_WORDS_PER_CODE_BLOCK + 2]);
-
-    // zero pad TB up to bytesize divsible by 4
-    if(threadIdx.x == 0)
-    {
-        if(reverseBytes)
-        { // FIXME might not be related to reverseBytes
-            crc = __brev(crc) >> (32 - crcPolyBitSize);
-        }
-
-        // Separate per-CB CRCs are only useful for debugging. Disable if outputCBCRCs is nullptr.
-        if(outputCBCRCs != nullptr)
-        {
-            *(outputCBCRCs + sh_nCodeBlocksSum + codeBlockIdx) = crc;
-        }
-        CB_output_bytes[codeBlockDataByteSize]     = (uint8_t)crc & 0xff;
-        CB_output_bytes[codeBlockDataByteSize + 1] = (uint8_t)(crc >> 8) & 0xff;
-        if(crcPolyBitSize == LARGE_L_BITS)
-        { // Not executed in single-CB case with 16-bit per-TB CRC.
-            CB_output_bytes[codeBlockDataByteSize + 2] = (uint8_t)(crc >> 16) & 0xff;
-        }
-    }
+    buildPdschCodeBlock(desc, shmemBuf);
 }
 
 // KERNEL computing CRC of transport block; two levels (block and grid) of
+template<bool RawInput = false>
 __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
     uint32_t*          outputTBCRCs = desc.d_tbCRCs;
@@ -651,41 +401,21 @@ __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crc
     // Word size
     tbBase >>= 2; // divide by sizeof(uint32_t)
 
-    int      crc   = 0;
-    uint32_t in    = 0;
-    uint32_t inVal = 0;
-    uint64_t inPad = 0;
-    /*
-    if(tid < tbSize){
-	    shmemBuf[threadIdx.x + 1] = *(inputTBs + tbBase + tid);
-    if(threadIdx.x == 0)
-	    shmemBuf[0] = tid == 0 ? 0 : *(inputTBs + tbBase + tid - 1);
-    }
-    __syncthreads();
-*/
-    if(tid < tbSize)
-    {
-        if(tid == 0)
-        {
-            in = *(inputTBs + tbBase + tid);
-            //   in    = shmemBuf[threadIdx.x + 1];
-            inVal = (in << (tbShiftBytes * 8)) & 0xffffffff;
-        }
-        else
-        {
-            in = *(inputTBs + tbBase + tid);
-            // in    = shmemBuf[threadIdx.x + 1];
-            inPad = (uint64_t)in << sizeof(uint32_t) * 8;
-            inPad ^= *(inputTBs + tbBase + tid - 1);
-            // inPad ^= shmemBuf[threadIdx.x];
-            inVal = (inPad >> (32 - (tbShiftBytes * 8))) & 0xffffffff;
-        }
+    const auto loadWord = [&](uint32_t i) {
+        if constexpr (RawInput)
+            return pdschInputWord(inputTBs + tbBase, i, tbPrmsArray[blockIdx.y].tbSize);
+        return inputTBs[tbBase + i];
+    };
 
-        if(reverseBytes)
-        { // reverseBytes reverses bit order and reorders bytes (endianness change)
-            inVal = __brev(inVal);
-            inVal = swap<32>(inVal);
-        }
+    uint32_t crc = 0;
+    if (tid < tbSize)
+    {
+        const uint32_t current = loadWord(tid);
+        const uint32_t previous = (tid && tbShiftBytes) ? loadWord(tid - 1) : 0;
+        const uint64_t pair = (static_cast<uint64_t>(current) << 32) | previous;
+        uint32_t inVal = pair >> (32 - tbShiftBytes * 8);
+        if (!RawInput && reverseBytes)
+            inVal = swap<32>(__brev(inVal));
 
         int      offset = G_CRC_24_A_P_LUT_SIZE - tbSize + tid;
         uint32_t tabVal;
@@ -722,6 +452,15 @@ __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crc
 }
 
 } // namespace crc
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool setupPdschRawTbCrc(CUDA_KERNEL_NODE_PARAMS& node)
+{
+    MemtraceDisableScope md;
+    return cudaGetFuncBySymbol(&node.func,
+                              reinterpret_cast<void*>(crc::crcDownlinkPdschTransportBlockKernel<true>)) == cudaSuccess;
+}
+#endif
 
 cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEncodeLaunchConfig,
                                               uint32_t*                    d_cbCRCs,
@@ -809,6 +548,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     desc.d_codeBlocks           = d_codeBlocks;
     desc.d_tbPrmsArray          = d_tbPrmsArray;
     desc.reverseBytes           = (reverseBytes == 1);
+    desc.codeBlocksOnly         = (codeBlocksOnly != 0);
 
     // Optional descriptor copy to GPU memory
     // When running as part of a pipeline, it's better to do a single copy of all descriptors in the pipeline,
@@ -835,17 +575,15 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
 
     uint32_t shmem_size = sizeof(uint32_t) * crc::WARP_SIZE;
 
-    cudaFunction_t TB_device_function, CB_device_function;
-
-    // When running as part of the PDSCH pipeline (!enable_desc_async_copy),
-    // update the kernel functions only during the first call to cuphySetupCrcEncode. Doing so is OK as they are not templated and do not change.
-    if(enable_desc_async_copy || (crcEncodeLaunchConfig->m_kernelNodeParams[0].func == nullptr) || (crcEncodeLaunchConfig->m_kernelNodeParams[1].func == nullptr))
+    // The general CRC entry uses the same kernels at each Setup.
+    if (enable_desc_async_copy || crcEncodeLaunchConfig->m_kernelNodeParams[0].func == nullptr ||
+        crcEncodeLaunchConfig->m_kernelNodeParams[1].func == nullptr)
     {
-        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&TB_device_function, reinterpret_cast<void*>(crc::crcDownlinkPdschTransportBlockKernel)));}
-        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&CB_device_function, reinterpret_cast<void*>(crc::crcDownlinkPdschCodeBlocksKernel)));}
-
-        crcEncodeLaunchConfig->m_kernelNodeParams[0].func = TB_device_function;
-        crcEncodeLaunchConfig->m_kernelNodeParams[1].func = CB_device_function;
+        MemtraceDisableScope md;
+        CUDA_CHECK(cudaGetFuncBySymbol(&crcEncodeLaunchConfig->m_kernelNodeParams[0].func,
+                                      reinterpret_cast<void*>(crc::crcDownlinkPdschTransportBlockKernel<>)));
+        CUDA_CHECK(cudaGetFuncBySymbol(&crcEncodeLaunchConfig->m_kernelNodeParams[1].func,
+                                      reinterpret_cast<void*>(crc::crcDownlinkPdschCodeBlocksKernel)));
     }
 
     // For crcDownlinkPdschTransportBlockKernel. Should be launched only if (!codeBlocksonly)
@@ -864,10 +602,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     crcEncodeLaunchConfig->m_kernelNodeParams[1].gridDimX  = gCBSize.x;
     crcEncodeLaunchConfig->m_kernelNodeParams[1].gridDimY  = gCBSize.y;
     crcEncodeLaunchConfig->m_kernelNodeParams[1].gridDimZ  = gCBSize.z;
-    // Shared memory will contain two copies a of a code block with one that might not start at a 32-bit boundary, so 2 extra words are needed to store head and tail fragments
-    //crcEncodeLaunchConfig->m_kernelNodeParams[1].sharedMemBytes = (crc::MAX_WORDS_PER_CODE_BLOCK + (crc::MAX_WORDS_PER_CODE_BLOCK + 2)) * sizeof(uint32_t);
-    //Also add blockSize / WARP_SIZE elements to avoid syncthreads before xorReductionWarpShared.
-    crcEncodeLaunchConfig->m_kernelNodeParams[1].sharedMemBytes = (crc::MAX_WORDS_PER_CODE_BLOCK + (crc::MAX_WORDS_PER_CODE_BLOCK + 2) + (blockSize / crc::WARP_SIZE)) * sizeof(uint32_t);
+    crcEncodeLaunchConfig->m_kernelNodeParams[1].sharedMemBytes = crc::pdschCodeBlockCrcSharedBytes(blockSize);
 
     return CUPHY_STATUS_SUCCESS;
 }

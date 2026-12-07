@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 struct crcEncodeDescr
 {
     uint32_t*     d_cbCRCs;
@@ -26,6 +28,10 @@ struct crcEncodeDescr
     bool            codeBlocksOnly;
 };
 typedef struct crcEncodeDescr crcEncodeDescr_t;
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool setupPdschRawTbCrc(CUDA_KERNEL_NODE_PARAMS& node);
+#endif
 
 struct prepareCrcEncodeDescr
 {

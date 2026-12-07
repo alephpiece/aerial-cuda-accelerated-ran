@@ -48,6 +48,14 @@
 
 using namespace cuphy;
 
+#if defined(__HIP_PLATFORM_AMD__)
+bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
+                           crcEncodeDescr_t& raw_crc,
+                           const cuphyCrcEncodeLaunchConfig& crc,
+                           const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
+                           const cuphyPdschDmrsLaunchConfig& dmrs);
+#endif
+
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
 {
     PdschPerTbParams TB_params = kernel_params[TB_id];
@@ -1768,12 +1776,9 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
 
 void PdschTx::runCRCMultipleCells(cudaStream_t cuda_strm, bool ref_check)
 {
-    // Run prepare-crc kernel
     CUresult status_prepare = launch_kernel(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams, cuda_strm);
-    if(status_prepare != CUDA_SUCCESS)
-    {
-       throw std::runtime_error("Prepare CRC Encode error(s)");
-    }
+    if (status_prepare != CUDA_SUCCESS)
+        throw std::runtime_error("Prepare CRC Encode error(s)");
 
     // CRC has 2 kernels: one for per-TB CRC computation and one for per-CB CRC computation
     CUresult status_k1 = (read_TB_CRC) ? CUDA_SUCCESS : launch_kernel(m_crc_encode_launch_cfg.get()->m_kernelNodeParams[0], cuda_strm);
@@ -3213,7 +3218,7 @@ std::unique_ptr<PdschTx::CompactGraph> PdschTx::createCompactGraph(bool include_
 {
     // Seed the fixed chain with the same argument layouts as the general graph.
     // Setup replaces every active node before the graph can be launched.
-    const std::array placeholders{
+    const CompactGraphParams placeholders{
         &m_emptyNodeParamsDriver,
         include_tb_crc ? &m_emptyNodeParamsDriver_48B : nullptr,
         &m_emptyNodeParamsDriver_48B,
@@ -3221,16 +3226,21 @@ std::unique_ptr<PdschTx::CompactGraph> PdschTx::createCompactGraph(bool include_
         &m_emptyNodeParamsDriver,
         &m_emptyNodeParamsDriver,
     };
+    return instantiateCompactGraph(placeholders);
+}
 
+std::unique_ptr<PdschTx::CompactGraph> PdschTx::instantiateCompactGraph(
+    const CompactGraphParams& params)
+{
     auto compact = std::make_unique<CompactGraph>();
     CU_CHECK_EXCEPTION(cuGraphCreate(&compact->graph, 0));
     const CUgraphNode* previous = nullptr;
-    for (size_t i = 0; i < placeholders.size(); ++i)
+    for (size_t i = 0; i < params.size(); ++i)
     {
-        if (placeholders[i] != nullptr)
+        if (params[i] != nullptr)
         {
             CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&compact->nodes[i], compact->graph, previous,
-                                                  previous ? 1 : 0, placeholders[i]));
+                                                  previous ? 1 : 0, params[i]));
             previous = &compact->nodes[i];
         }
     }
@@ -3242,6 +3252,85 @@ std::unique_ptr<PdschTx::CompactGraph> PdschTx::createCompactGraph(bool include_
     return compact;
 }
 
+CUresult PdschTx::CompactGraph::update(const CompactGraphParams& params) const
+{
+    for (size_t i = 0; i < nodes.size(); ++i)
+    {
+        if (nodes[i] != nullptr)
+        {
+            const CUresult status = cuGraphExecKernelNodeSetParams(exec, nodes[i], params[i]);
+            if (status != CUDA_SUCCESS)
+                return status;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
+{
+    const auto& tb = kernel_params[0];
+    if (REVERT_TO_ASYNC_COPIES != 1 || pdsch_data_in_is_gpu_buffer || !d_prepare_crc_input_buffer ||
+        tb.tbStartOffset % alignof(uint32_t) != 0)
+        return nullptr;
+
+    // Each raw segment starts on a byte boundary. The final segment includes
+    // the TB CRC when the TB is split into more than one code block.
+    const uint32_t crc_bits = multiple_cbs ? 24 : compute_TB_CRC(8 * tb.tbSize);
+    const uint32_t segment_bits = tb.K - tb.F - crc_bits;
+    const uint64_t expected_bytes = tb.tbSize + (multiple_cbs ? 3u : 0u);
+    if (segment_bits % 8 != 0 || static_cast<uint64_t>(segment_bits / 8) * tb.num_CBs != expected_bytes)
+        return nullptr;
+
+    const auto& crc = *m_crc_encode_launch_cfg;
+    m_raw_crc = *static_cast<const crcEncodeDescr_t*>(crc.m_desc);
+    m_raw_crc.d_inputTransportBlocks = reinterpret_cast<const uint32_t*>(
+        d_prepare_crc_input_buffer.get() + tb.tbStartOffset);
+    if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc,
+                               crc, m_ldpc_encode_launch_cfg[0], tb.Zc, *m_dmrs_launch_cfg))
+        return nullptr;
+
+    if (multiple_cbs)
+    {
+        m_raw_tb_crc = crc.m_kernelNodeParams[0];
+        m_raw_tb_crc_arg = &m_raw_crc;
+        m_raw_tb_crc.kernelParams = &m_raw_tb_crc_arg;
+        if (!setupPdschRawTbCrc(m_raw_tb_crc))
+            return nullptr;
+    }
+
+    const CompactGraphParams params{
+        nullptr,
+        multiple_cbs ? &m_raw_tb_crc : nullptr,
+        &m_fused_crc_ldpc,
+        nullptr,
+        &m_rate_matching_launch_cfg->m_kernelNodeParams[0],
+        nullptr,
+    };
+    auto& cached = m_fused_compact_graphs[multiple_cbs];
+    if (!cached)
+    {
+        try
+        {
+            cached = instantiateCompactGraph(params);
+            return cached->exec;
+        }
+        catch (const std::exception& error)
+        {
+            NVLOGW_FMT(NVLOG_PDSCH, "Using the existing PDSCH graph after fused graph creation failed: {}", error.what());
+            return nullptr;
+        }
+    }
+
+    const CUresult status = cached->update(params);
+    if (status == CUDA_SUCCESS)
+        return cached->exec;
+
+    NVLOGW_FMT(NVLOG_PDSCH, "Using the existing PDSCH graph after fused graph update failed: {}",
+               static_cast<int>(status));
+    cached.reset();
+    return nullptr;
+}
+
 CUgraphExec PdschTx::updateCompactGraph()
 {
     const auto& group = *dynamic_params->pCellGrpDynPrm;
@@ -3250,12 +3339,13 @@ CUgraphExec PdschTx::updateCompactGraph()
         num_cells != 1 || num_TBs != 1 || total_LDPC_kernel_configs != 1 ||
         kernel_params[0].testModel != 0 || group.nCsiRsPrms != 0 || group.nPrecodingMatrices != 0 ||
         (dynamic_params->procModeBmsk & PDSCH_PROC_MODE_SETUP_ONCE_FALLBACK) != 0)
-    {
         return nullptr;
-    }
 
-    const CompactGraph& compact = *m_compact_graphs[cell_max_CBs > 1];
-    const std::array params{
+    const bool multiple_cbs = cell_max_CBs > 1;
+    if (const CUgraphExec fused = tryFusedCompactGraph(multiple_cbs))
+        return fused;
+
+    const CompactGraphParams params{
         &m_prepare_crc_encode_launch_cfg->m_kernelNodeParams,
         &m_crc_encode_launch_cfg->m_kernelNodeParams[0],
         &m_crc_encode_launch_cfg->m_kernelNodeParams[1],
@@ -3263,21 +3353,15 @@ CUgraphExec PdschTx::updateCompactGraph()
         &m_rate_matching_launch_cfg->m_kernelNodeParams[0],
         &m_dmrs_launch_cfg->m_kernelNodeParams,
     };
-    for (size_t i = 0; i < compact.nodes.size(); ++i)
-    {
-        if (compact.nodes[i] != nullptr)
-        {
-            const CUresult status = cuGraphExecKernelNodeSetParams(compact.exec, compact.nodes[i], params[i]);
-            if (status != CUDA_SUCCESS)
-            {
-                m_compact_graphs_enabled = false;
-                NVLOGW_FMT(NVLOG_PDSCH, "Using the general PDSCH graph after compact graph update failed: {}",
-                          static_cast<int>(status));
-                return nullptr;
-            }
-        }
-    }
-    return compact.exec;
+    const auto& compact = *m_compact_graphs[multiple_cbs];
+    const CUresult status = compact.update(params);
+    if (status == CUDA_SUCCESS)
+        return compact.exec;
+
+    m_compact_graphs_enabled = false;
+    NVLOGW_FMT(NVLOG_PDSCH, "Using the general PDSCH graph after compact graph update failed: {}",
+               static_cast<int>(status));
+    return nullptr;
 }
 #endif
 
