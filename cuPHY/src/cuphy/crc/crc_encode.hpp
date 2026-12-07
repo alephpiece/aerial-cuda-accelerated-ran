@@ -26,9 +26,12 @@ struct crcEncodeDescr
     const PdschPerTbParams* d_tbPrmsArray;
     bool            reverseBytes;
     bool            codeBlocksOnly;
-    bool            rawInput;
 };
 typedef struct crcEncodeDescr crcEncodeDescr_t;
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool setupPdschRawTbCrc(CUDA_KERNEL_NODE_PARAMS& node);
+#endif
 
 struct prepareCrcEncodeDescr
 {

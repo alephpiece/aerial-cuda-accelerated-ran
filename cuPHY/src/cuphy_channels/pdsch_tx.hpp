@@ -30,6 +30,10 @@
 #include <string>
 #include "empty_kernels.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "crc/crc_encode.hpp"
+#endif
+
 #define PDSCH_USE_BATCHED_MEMCPY 1 // Enables batches async memcpy along with a static parameter field.  Set to 0, to disable just this specific batched memcpy.
                                    // Provided as a separate knob for convenience, as a single yaml parameter controls the relevant static parameters for all channels/batched mem. copies in cuBB tests.
 
@@ -455,12 +459,15 @@ private:
     void createAndInstantiateGraph();
 
 #if defined(__HIP_PLATFORM_AMD__)
+    using CompactGraphParams = std::array<const CUDA_KERNEL_NODE_PARAMS*, 6>;
+
     struct CompactGraph
     {
         CompactGraph() = default;
         CompactGraph(const CompactGraph&) = delete;
         CompactGraph& operator=(const CompactGraph&) = delete;
         ~CompactGraph();
+        CUresult update(const CompactGraphParams& params) const;
 
         CUgraph graph{};
         CUgraphExec exec{};
@@ -469,6 +476,9 @@ private:
 
     std::array<std::unique_ptr<CompactGraph>, 2> m_compact_graphs{};
     std::array<std::unique_ptr<CompactGraph>, 2> m_fused_compact_graphs{};
+    crcEncodeDescr_t m_raw_crc{};
+    CUDA_KERNEL_NODE_PARAMS m_raw_tb_crc{};
+    void* m_raw_tb_crc_arg{};
     CUDA_KERNEL_NODE_PARAMS m_fused_crc_ldpc{};
     std::array<void*, 3> m_fused_crc_ldpc_args{};
     CUgraphExec m_compact_exec{};
@@ -477,8 +487,8 @@ private:
 
     void createCompactGraphsIfSupported();
     std::unique_ptr<CompactGraph> createCompactGraph(bool include_tb_crc);
-    std::unique_ptr<CompactGraph> instantiateCompactGraph(
-        const std::array<const CUDA_KERNEL_NODE_PARAMS*, 6>& params);
+    std::unique_ptr<CompactGraph> instantiateCompactGraph(const CompactGraphParams& params);
+    CUgraphExec tryFusedCompactGraph(bool multiple_cbs);
     CUgraphExec updateCompactGraph();
 #endif
 

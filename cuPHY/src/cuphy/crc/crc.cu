@@ -357,15 +357,14 @@ cuphyStatus_t launch(
 }
 
 // KERNEL computing CRC of Code Blocks and assembling the Transport Block
-template<unsigned WordsPerThread, bool Packed = false>
 __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
     extern __shared__ uint32_t shmemBuf[];
-    buildPdschCodeBlock<WordsPerThread, Packed>(desc, shmemBuf);
+    buildPdschCodeBlock(desc, shmemBuf);
 }
 
 // KERNEL computing CRC of transport block; two levels (block and grid) of
-template<unsigned WordsPerThread>
+template<bool RawInput = false>
 __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
     uint32_t*          outputTBCRCs = desc.d_tbCRCs;
@@ -402,23 +401,22 @@ __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crc
     // Word size
     tbBase >>= 2; // divide by sizeof(uint32_t)
 
-    const auto word = [&](uint32_t i) {
-        const uint32_t current = pdschInputWord(inputTBs + tbBase, i, tbPrmsArray[blockIdx.y].tbSize, desc.rawInput);
-        const uint32_t previous = i ? pdschInputWord(inputTBs + tbBase, i - 1, tbPrmsArray[blockIdx.y].tbSize, desc.rawInput) : 0;
-        const uint64_t pair = (static_cast<uint64_t>(current) << 32) | previous;
-        const uint32_t value = pair >> (32 - tbShiftBytes * 8);
-        return reverseBytes && !desc.rawInput ? swap<32>(__brev(value)) : value;
+    const auto loadWord = [&](uint32_t i) {
+        if constexpr (RawInput)
+            return pdschInputWord(inputTBs + tbBase, i, tbPrmsArray[blockIdx.y].tbSize);
+        return inputTBs[tbBase + i];
     };
 
     uint32_t crc = 0;
-    if constexpr (WordsPerThread > 1)
+    if (tid < tbSize)
     {
-        crc = pdschCrcChunk<24, WordsPerThread>(tid * WordsPerThread, tbSize, word,
-                 G_CRC_24_A_P_LUT, G_CRC_24_A_P_LUT_SIZE, G_CRC_24_A_256_LUT, *POLY_A);
-    }
-    else if(tid < tbSize)
-    {
-        uint32_t inVal = word(tid);
+        const uint32_t current = loadWord(tid);
+        const uint32_t previous = (tid && tbShiftBytes) ? loadWord(tid - 1) : 0;
+        const uint64_t pair = (static_cast<uint64_t>(current) << 32) | previous;
+        uint32_t inVal = pair >> (32 - tbShiftBytes * 8);
+        if (!RawInput && reverseBytes)
+            inVal = swap<32>(__brev(inVal));
+
         int      offset = G_CRC_24_A_P_LUT_SIZE - tbSize + tid;
         uint32_t tabVal;
 
@@ -455,16 +453,14 @@ __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crc
 
 } // namespace crc
 
-static unsigned pdschCrcWordsPerThread(const char* setting)
+#if defined(__HIP_PLATFORM_AMD__)
+bool setupPdschRawTbCrc(CUDA_KERNEL_NODE_PARAMS& node)
 {
-    const char* value = std::getenv(setting);
-    if (value && value[0] && value[1] == '\0')
-    {
-        if (value[0] == '2') return 2;
-        if (value[0] == '4') return 4;
-    }
-    return 1;
+    MemtraceDisableScope md;
+    return cudaGetFuncBySymbol(&node.func,
+                              reinterpret_cast<void*>(crc::crcDownlinkPdschTransportBlockKernel<true>)) == cudaSuccess;
 }
+#endif
 
 cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEncodeLaunchConfig,
                                               uint32_t*                    d_cbCRCs,
@@ -552,7 +548,6 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     desc.d_codeBlocks           = d_codeBlocks;
     desc.d_tbPrmsArray          = d_tbPrmsArray;
     desc.reverseBytes           = (reverseBytes == 1);
-    desc.rawInput               = false;
 
     // Optional descriptor copy to GPU memory
     // When running as part of a pipeline, it's better to do a single copy of all descriptors in the pipeline,
@@ -573,42 +568,21 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEn
     dim3           gCBSize(gridSizeCBX, gridSizeCBY);
     uint32_t       tbSize = (maxTBByteSize + sizeof(uint32_t) - 1) / sizeof(uint32_t);
 
-    static const unsigned tb_words = pdschCrcWordsPerThread("CUPHY_PDSCH_TB_CRC_WORDS");
-    static const unsigned cb_words = pdschCrcWordsPerThread("CUPHY_PDSCH_CB_CRC_WORDS");
-    static const bool packed = std::getenv("CUPHY_PDSCH_CRC_PACKED") || std::getenv("CUPHY_PDSCH_RAW_CRC");
-    const unsigned tb_group = reverseBytes ? tb_words : 1;
-    const unsigned cb_group = reverseBytes ? cb_words : 1;
-    const unsigned words_per_block = blockSize * tb_group;
-    uint32_t gridSizeTBX = (tbSize + words_per_block - 1) / words_per_block;
+    uint32_t gridSizeTBX = (tbSize + blockSize - 1) / blockSize;
     uint32_t gridSizeTBY = nTBs;
     dim3     gTBSize(gridSizeTBX, gridSizeTBY);
 
     uint32_t shmem_size = sizeof(uint32_t) * crc::WARP_SIZE;
 
-    cudaFunction_t TB_device_function, CB_device_function;
-
-    // When running as part of the PDSCH pipeline (!enable_desc_async_copy),
-    // update the kernel functions only during the first call to cuphySetupCrcEncode. Doing so is OK as they are not templated and do not change.
-    if(enable_desc_async_copy || tb_words > 1 || cb_words > 1 ||
-       (crcEncodeLaunchConfig->m_kernelNodeParams[0].func == nullptr) || (crcEncodeLaunchConfig->m_kernelNodeParams[1].func == nullptr))
+    // The general CRC entry uses the same kernels at each Setup.
+    if (enable_desc_async_copy || crcEncodeLaunchConfig->m_kernelNodeParams[0].func == nullptr ||
+        crcEncodeLaunchConfig->m_kernelNodeParams[1].func == nullptr)
     {
-        auto tb = crc::crcDownlinkPdschTransportBlockKernel<1>;
-        if (tb_group == 2) tb = crc::crcDownlinkPdschTransportBlockKernel<2>;
-        if (tb_group == 4) tb = crc::crcDownlinkPdschTransportBlockKernel<4>;
-        auto cb = crc::crcDownlinkPdschCodeBlocksKernel<1>;
-        if (cb_group == 2) cb = crc::crcDownlinkPdschCodeBlocksKernel<2>;
-        if (cb_group == 4) cb = crc::crcDownlinkPdschCodeBlocksKernel<4>;
-        if (packed)
-        {
-            cb = crc::crcDownlinkPdschCodeBlocksKernel<1, true>;
-            if (cb_group == 2) cb = crc::crcDownlinkPdschCodeBlocksKernel<2, true>;
-            if (cb_group == 4) cb = crc::crcDownlinkPdschCodeBlocksKernel<4, true>;
-        }
-        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&TB_device_function, reinterpret_cast<void*>(tb)));}
-        {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&CB_device_function, reinterpret_cast<void*>(cb)));}
-
-        crcEncodeLaunchConfig->m_kernelNodeParams[0].func = TB_device_function;
-        crcEncodeLaunchConfig->m_kernelNodeParams[1].func = CB_device_function;
+        MemtraceDisableScope md;
+        CUDA_CHECK(cudaGetFuncBySymbol(&crcEncodeLaunchConfig->m_kernelNodeParams[0].func,
+                                      reinterpret_cast<void*>(crc::crcDownlinkPdschTransportBlockKernel<>)));
+        CUDA_CHECK(cudaGetFuncBySymbol(&crcEncodeLaunchConfig->m_kernelNodeParams[1].func,
+                                      reinterpret_cast<void*>(crc::crcDownlinkPdschCodeBlocksKernel)));
     }
 
     // For crcDownlinkPdschTransportBlockKernel. Should be launched only if (!codeBlocksonly)

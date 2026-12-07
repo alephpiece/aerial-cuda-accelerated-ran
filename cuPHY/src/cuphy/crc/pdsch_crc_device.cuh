@@ -39,53 +39,10 @@ constexpr unsigned pdschCodeBlockCrcSharedBytes(unsigned threads)
     return (PDSCH_CB_CRC_REDUCTION_OFFSET + threads / WARP_SIZE) * sizeof(uint32_t);
 }
 
-__device__ inline uint32_t pdschCrcWord(uint32_t data, uint32_t lut[4][256])
-{
-    return lut[3][static_cast<uint8_t>(data)] ^ lut[2][static_cast<uint8_t>(data >> 8)] ^
-           lut[1][static_cast<uint8_t>(data >> 16)] ^ lut[0][static_cast<uint8_t>(data >> 24)];
-}
-
-// Accumulate adjacent words locally, then place the chunk in the final CRC
-// with one GF(2) product. The slicing-by-four table shifts the accumulated
-// remainder by 32 bits when it is placed above the next word.
-template<unsigned Bits, unsigned Words, typename Word, typename Power>
-__device__ inline uint32_t pdschCrcChunk(uint32_t begin, uint32_t count, const Word& word,
-                                  const Power* powers, uint32_t power_count,
-                                  uint32_t lut[4][256], uint32_t poly)
-{
-    if (begin >= count)
-        return 0;
-
-    // The terminal word already contains the polynomial's zero padding.
-    // Its legacy left shift gives it a different placement than the ordinary
-    // words, so keep its contribution separate.
-    const uint32_t end = min(begin + Words, count - 1);
-    const uint32_t tail = begin + Words >= count ? pdschCrcWord(word(count - 1) << Bits, lut) : 0;
-    if (end == begin)
-        return tail;
-
-    uint32_t crc = 0;
-    for (uint32_t i = begin; i < end; ++i)
-    {
-        crc = pdschCrcWord(word(i) ^ swap<32>(crc << (32 - Bits)), lut);
-    }
-
-    uint32_t power = powers[power_count - (count - end)];
-    uint32_t placed = 0;
-#pragma unroll
-    for (unsigned i = 0; i < Bits; ++i)
-    {
-        placed ^= (crc & 1u) ? power : 0;
-        power = (power << 1) ^ (power & (1u << (Bits - 1)) ? poly : 0);
-        crc >>= 1;
-    }
-    return (placed & ((1u << Bits) - 1u)) ^ tail;
-}
-
-__device__ inline uint32_t pdschInputWord(const uint32_t* data, uint32_t word, uint32_t bytes, bool raw)
+__device__ inline uint32_t pdschInputWord(const uint32_t* data, uint32_t word, uint32_t bytes)
 {
     const uint32_t offset = word * 4;
-    if (!raw || offset + 4 <= bytes)
+    if (offset + 4 <= bytes)
         return data[word];
     uint32_t padded = 0;
     const auto* source = reinterpret_cast<const uint8_t*>(data);
@@ -94,7 +51,7 @@ __device__ inline uint32_t pdschInputWord(const uint32_t* data, uint32_t word, u
     return padded;
 }
 
-template<unsigned WordsPerThread, bool Packed, bool MirrorCrc = false>
+template<bool RawSingleTb = false>
 __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc, uint32_t* shmemBuf)
 {
     uint32_t*          outputCBCRCs = desc.d_cbCRCs;
@@ -181,7 +138,7 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
 
     uint8_t* tbCRCBytes = reinterpret_cast<uint8_t*>(tbCRCs);
 
-    if constexpr (Packed)
+    if constexpr (RawSingleTb)
     {
         const uint32_t start_byte = total_src_tb_offset + CB_id * codeBlockDataByteSize;
         const bool tail_cb = per_CB_CRC_byte_size && CB_id + 1 == tbPrmsArray[TB_id].num_CBs;
@@ -196,11 +153,10 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
             {
                 const uint32_t index = (start_byte + cb_byte) / 4;
                 const unsigned shift = (start_byte % 4) * 8;
-                packed = pdschInputWord(source, index, tb_bytes, desc.rawInput) >> shift;
+                packed = pdschInputWord(source, index, tb_bytes) >> shift;
                 if (shift)
-                    packed |= pdschInputWord(source, index + 1, tb_bytes, desc.rawInput) << (32 - shift);
-                if (desc.rawInput)
-                    packed = swap<32>(__brev(packed));
+                    packed |= pdschInputWord(source, index + 1, tb_bytes) << (32 - shift);
+                packed = swap<32>(__brev(packed));
             }
             else
             {
@@ -210,9 +166,7 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
                     uint32_t value;
                     if (i < source_bytes)
                     {
-                        value = d_inputTransportBlocks[start_byte + i];
-                        if (desc.rawInput)
-                            value = __brev(value) >> 24;
+                        value = __brev(d_inputTransportBlocks[start_byte + i]) >> 24;
                     }
                     else
                     {
@@ -292,7 +246,7 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
 
     const auto word = [&](uint32_t i) {
         uint32_t value = shmemBuf[i];
-        if constexpr (Packed)
+        if constexpr (RawSingleTb)
         {
             const unsigned shift = cbShiftBytes * 8;
             if (shift)
@@ -304,28 +258,7 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
         }
         return reverseBytes ? swap<32>(__brev(value)) : value;
     };
-    if constexpr (WordsPerThread > 1)
-    {
-        for (uint32_t first = tid * WordsPerThread; first < size; first += blockDim.x * WordsPerThread)
-        {
-            if (tbPrmsArray[blockIdx.y].num_CBs > 1)
-            {
-                crc ^= pdschCrcChunk<24, WordsPerThread>(first, size, word, G_CRC_24_B_P_LUT,
-                         G_CRC_24_B_P_LUT_SIZE, G_CRC_24_B_256_LUT, G_CRC_24_B);
-            }
-            else if (crcPolyBitSize == SMALL_L_BITS)
-            {
-                crc ^= pdschCrcChunk<16, WordsPerThread>(first, size, word, G_CRC_16_P_LUT,
-                         G_CRC_16_P_LUT_SIZE, G_CRC_16_256_LUT, G_CRC_16);
-            }
-            else
-            {
-                crc ^= pdschCrcChunk<24, WordsPerThread>(first, size, word, G_CRC_24_A_P_LUT,
-                         G_CRC_24_A_P_LUT_SIZE, G_CRC_24_A_256_LUT, G_CRC_24_A);
-            }
-        }
-    }
-    else while(tid < size)
+    while(tid < size)
     {
         // CRC "map"
 
@@ -416,9 +349,8 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
         { // Not executed in single-CB case with 16-bit per-TB CRC.
             CB_output_bytes[codeBlockDataByteSize + 2] = (uint8_t)(crc >> 16) & 0xff;
         }
-        if constexpr (MirrorCrc)
+        if constexpr (RawSingleTb)
         {
-            static_assert(Packed);
             for (unsigned byte = 0; byte < crcPolyBitSize / 8; ++byte)
                 dataBytes[codeBlockDataByteSize + byte] = static_cast<uint8_t>(crc >> (8 * byte));
         }
