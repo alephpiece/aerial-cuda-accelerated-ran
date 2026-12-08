@@ -19,9 +19,6 @@
 
 #include <assert.h>
 #include "ldpc2_desc.cuh"
-#if defined(__gfx936__)
-#include "ldpc2_bg2_hard_check.cuh"
-#endif
 #include "ldpc2_c2v.cuh"
 #include "ldpc2_app_address_fp_desc.cuh"
 #include "ldpc2_app_address_fp_dp_desc.cuh"
@@ -422,8 +419,7 @@ void ldpc2_BG2_shm_index_fp_desc_dyn_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_lo
     //------------------------------------------------------------------
     // Perform iterations
 #if defined(__gfx936__)
-    if (!bg2_hard_check::recoverCodeword(reinterpret_cast<uint16_t*>(smem), decodeDesc.config))
-        bg2_decode_rows(smem, decodeDesc.config, bgdesc);
+    bg2_decode_rows(smem, decodeDesc.config, bgdesc);
 #else
     kernel_config_t::sched_t sched(smem,
                                    decodeDesc.config,

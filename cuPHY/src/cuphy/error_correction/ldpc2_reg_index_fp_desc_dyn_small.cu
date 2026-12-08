@@ -19,9 +19,6 @@
 
 #include <assert.h>
 #include "ldpc2_desc.cuh"
-#if defined(__gfx936__)
-#include "ldpc2_bg2_hard_check.cuh"
-#endif
 #include "ldpc2_c2v.cuh"
 #include "ldpc2_app_address_fp_desc.cuh"
 #include "ldpc2_app_address_fp_dp_desc.cuh"
@@ -403,17 +400,12 @@ void ldpc2_BG2_reg_index_fp_desc_dyn_small_23_tb(cuphyLDPCDecodeDesc_t decodeDes
     typedef ldpc2_reg_index_fp_desc_dyn_compact_kernel_config<2, 23> kernel_config_t;
 
     kernel_config_t::llr_loader_t::load_sync(smem, decodeDesc, blockIdx.x);
-#if defined(__gfx936__)
-    if (!bg2_hard_check::recoverCodeword(reinterpret_cast<uint16_t*>(smem), decodeDesc.config))
-#endif
+    const int SMEM_OFFSET = static_cast<int>(__cvta_generic_to_shared(smem));
+    kernel_config_t::sched_t sched(decodeDesc.config, bgdesc, SMEM_OFFSET, threadIdx.x);
+    for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
     {
-        const int SMEM_OFFSET = static_cast<int>(__cvta_generic_to_shared(smem));
-        kernel_config_t::sched_t sched(decodeDesc.config, bgdesc, SMEM_OFFSET, threadIdx.x);
-        for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
-        {
-            sched.do_iteration_23();
-            if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
-        }
+        sched.do_iteration_23();
+        if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
     }
 
     // This specialization launches exactly one Z=8/16/32 codeword per CTA on
