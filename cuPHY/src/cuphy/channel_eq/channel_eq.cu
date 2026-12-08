@@ -3620,8 +3620,6 @@ eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr, const puschRx
     const uint16_t nDmrsSym    = drvdUeGrpPrms.nDmrsSyms / dmrsMaxLen;
 
     //--------------------------------------------------------------------------------------------------------
-    if constexpr (!std::is_void_v<HarqWriter>)
-        harq->initialize();
     typedef typename complex_from_scalar<TCompute>::type    TComplexCompute;
     typedef typename complex_from_scalar<TDataRx>::type     TComplexDataRx;
     typedef typename complex_from_scalar<TStorageIn>::type  TComplexStorageIn;
@@ -8126,6 +8124,7 @@ __global__ void softDemapToShortHarq(puschRxChEqStatDescr_t* stat,
                                      const __grid_constant__ ShortPuschHarq params)
 {
     ShortHarqWriter writer{params};
+    writer.initialize();
     eqMmseSoftDemapKernel_v4<float, __half, __half, float, 4, CUPHY_PUSCH_RX_SOFT_DEMAPPER_FULL_SLOT_SYMBOL_BITMASK>(
         stat, dyn, &writer);
 }
