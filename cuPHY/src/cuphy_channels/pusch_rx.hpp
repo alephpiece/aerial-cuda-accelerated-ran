@@ -36,6 +36,7 @@
 
 #if defined(__HIP_PLATFORM_AMD__)
 #include <optional>
+#include "channel_eq/short_pusch_harq.hpp"
 #endif
 
 #define LLR_FP16
@@ -616,6 +617,9 @@ private:
     cuphyPuschRxChEqLaunchCfgs_t         m_chEqSoftDemapAfterDftLaunchCfgs[CUPHY_MAX_PUSCH_EXECUTION_PATHS];
     cuphyPuschRxCfoTaEstLaunchCfgs_t     m_cfoTaEstLaunchCfgs;
     cuphyPuschRxRateMatchLaunchCfg_t     m_rateMatchLaunchCfg;
+#if defined(__HIP_PLATFORM_AMD__)
+    channel_eq::ShortPuschHarq m_shortHarq{};
+#endif
     std::vector<cuphyLDPCDecodeLaunchConfig_t> m_ldpcLaunchCfgs;
     cuphyPuschRxCrcDecodeLaunchCfg_t     m_crcLaunchCfgs[2]; // CB CRC + TB CRC
     cuphyPuschRxRssiLaunchCfgs_t         m_rssiLaunchCfgs[CUPHY_MAX_PUSCH_EXECUTION_PATHS];

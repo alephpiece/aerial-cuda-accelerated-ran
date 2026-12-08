@@ -21,6 +21,7 @@
 #include "pusch_utils.hpp"
 #if defined(__HIP_PLATFORM_AMD__)
 #include "pusch_initialization.hpp"
+#include "rate_matching/rate_matching.hpp"
 #include "mapped_upload.hpp"
 #endif
 #include "cuphy.hpp"
@@ -2263,6 +2264,9 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
 
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    m_shortHarq.output = nullptr;
+#endif
     cuphyStatus_t setupRateMatchStatus;
     cuphyStatus_t setupCrcDecodeStatus;
     if(m_nSchUes > 0)
@@ -2281,6 +2285,17 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
                                                           &m_rateMatchLaunchCfg,
                                                           phase1Stream); // stream to perform copy
 
+#if defined(__HIP_PLATFORM_AMD__)
+        const auto& soft = m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH];
+        if (setupRateMatchStatus == CUPHY_STATUS_SUCCESS && !m_cudaGraphModeEnabled && measureWithFrontLoadedDmrs() &&
+            m_nUes == 1 && m_nSchUes == 1 && m_ldpcPrms.useHalf && soft.nCfgs == 1 &&
+            !m_rateMatchLaunchCfg.enableResetBuffer && !m_rateMatchLaunchCfg.enableClampBuffer)
+        {
+            const auto& rm = *reinterpret_cast<const puschRxRateMatchDescr_t*>(dynCpuDescrStartAddrs[PUSCH_RATE_MATCH]);
+            channel_eq::prepareShortPuschHarq(m_shortHarq, soft.cfgs[0].kernelNodeParamsDriver, m_pTbPrmsCpu[0],
+                                              m_pHarqBuffers[0], rm.llr_vec_in[0], rm.descramblingOn);
+        }
+#endif
         setupCrcDecodeStatus = cuphySetupPuschRxCrcDecode(m_crcDecodeHndl,
                                                           m_nSchUes,
                                                           m_schUserIdxsVec.data(),
@@ -5896,6 +5911,12 @@ void PuschRx::fullSlotKernelLaunch()
         }
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    if (m_shortHarq.output)
+        channel_eq::launchShortPuschHarq(m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[0].kernelNodeParamsDriver,
+                                         m_shortHarq, phase1Stream);
+    else
+#endif
     for(uint32_t hetCfgIdx = 0; hetCfgIdx < m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs; ++hetCfgIdx)
     {
         const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[hetCfgIdx].kernelNodeParamsDriver;
@@ -6088,7 +6109,10 @@ void PuschRx::fullSlotKernelLaunch()
 
         // Launch main de_rate_matching_global2 kernel
         const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_rateMatchLaunchCfg.kernelNodeParamsDriver;
-        CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, stream));
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!m_shortHarq.output)
+#endif
+            CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, stream));
 
         // Launch clamp buffer kernel after derate matching
         if(m_rateMatchLaunchCfg.enableClampBuffer)
