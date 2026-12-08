@@ -175,6 +175,32 @@ __global__ void crcUplinkPuschCodeBlocksKernel(const __grid_constant__ puschRxCr
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// One short transport block uses a single CRC16 for both CB and TB. Its
+// payload includes the CRC bits; the final output word is zero-padded.
+__global__ void crcUplinkShortBlock(const __grid_constant__ ShortPuschCrc desc)
+{
+    const unsigned words = (desc.bytes + 3) / 4;
+    uint32_t crc = 0;
+    for (unsigned i = threadIdx.x; i < words; i += blockDim.x)
+    {
+        const uint32_t input = desc.input[i];
+        uint32_t word = desc.reverseBytes ? swap<32>(__brev(input)) : input;
+        crc ^= mulModCRCPolyLUT<uint16_t, 16>(word, G_CRC_16_P_LUT[i], G_CRC_16_256_LUT, G_CRC_16);
+        const unsigned remaining = desc.bytes - 4 * i;
+        if (remaining < 4) word &= (1u << (8 * remaining)) - 1;
+        desc.payload[i] = word;
+    }
+    __shared__ uint32_t partial[2];
+    crc = xorReductionWarpShared<uint32_t>(crc, partial);
+    if (threadIdx.x == 0)
+    {
+        *desc.cbCrc = crc;
+        *desc.tbCrc = crc;
+    }
+}
+#endif
+
 // KERNEL computing CRC of transport block; two levels (block and grid) of
 __global__ void crcUplinkPuschTransportBlockKernel(const __grid_constant__ puschRxCrcDecodeDescr_t desc)
 {
@@ -902,6 +928,9 @@ void puschRxCrcDecode::getDescrInfo(size_t& descrSizeBytes, size_t& descrAlignBy
 void puschRxCrcDecode::init(int reverseBytes)
 {
     m_reverseBytes = static_cast<bool>(reverseBytes);
+#if defined(__HIP_PLATFORM_AMD__)
+    {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_shortCrcKernelFunc, reinterpret_cast<void*>(crc::crcUplinkShortBlock)));}
+#endif
     {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_cbCrcKernelFunc, reinterpret_cast<void*>(crc::crcUplinkPuschCodeBlocksKernel)));}
     {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&m_tbCrcKernelFunc, reinterpret_cast<void*>(crc::crcUplinkPuschTransportBlockKernel)));}
 }
@@ -976,6 +1005,23 @@ void puschRxCrcDecode::setup(uint16_t                          nSchUes,
     dim3 tbCrcBlockDim(crc::GLOBAL_BLOCK_SIZE, 1, 1);
 
     // printf("TB CRC: grid (x y z) (%d %d %d), block (x y z) (%d %d %d)\n", tbCrcGridDim.x, tbCrcGridDim.y, tbCrcGridDim.z, tbCrcBlockDim.x, tbCrcBlockDim.y, tbCrcBlockDim.z);
+
+#if defined(__HIP_PLATFORM_AMD__)
+    if (nTbs == 1 && maxNCBsPerTB == 1 && reinterpret_cast<uintptr_t>(pOutputTBs) % alignof(uint32_t) == 0)
+    {
+        const auto& tb = pTbPrmsCpu[pSchUserIdxsCpu[0]];
+        const unsigned bytes = (tb.K - tb.F + 7) / 8;
+        if (tb.firstCodeBlockIndex == 0 && bytes > 0 && bytes <= crc::MAX_CB_BYTE_SIZE_FOR_CRC16)
+        {
+            desc.shortBlock = {pOutputCBCRCs, pOutputTBCRCs, reinterpret_cast<uint32_t*>(pOutputTBs),
+                               pInputCodeBlocks, bytes, m_reverseBytes};
+            pCbCrcLaunchCfg->kernelArgs[0] = &desc.shortBlock;
+            pCbCrcLaunchCfg->kernelNodeParamsDriver.func = m_shortCrcKernelFunc;
+            pCbCrcLaunchCfg->kernelNodeParamsDriver.blockDimX = 64;
+            pCbCrcLaunchCfg->kernelNodeParamsDriver.sharedMemBytes = 0;
+        }
+    }
+#endif
 
     pTbCrcLaunchCfg->desc                                  = pGpuDesc;
     pTbCrcLaunchCfg->kernelArgs[0]                         = &desc;

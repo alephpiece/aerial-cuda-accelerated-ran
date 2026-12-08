@@ -8163,7 +8163,7 @@ void prepareShortPuschHarq(ShortPuschHarq& params, const CUDA_KERNEL_NODE_PARAMS
         std::fill_n(params.gold, words, 0u);
         return;
     }
-    uint32_t x1 = 1, x2 = tb.cinit;
+    uint32_t x1 = 1, x2 = tb.cinit & 0x7fffffffu;
     // The PUSCH Gold sequence starts after the initial 1600 LFSR steps.
     for (unsigned i = 0; i < 1600 / 32; ++i)
     {

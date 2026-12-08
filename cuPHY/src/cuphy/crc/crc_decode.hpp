@@ -18,6 +18,18 @@
 #include <functional>
 #include "cuphy.h"
 
+#if defined(__HIP_PLATFORM_AMD__)
+struct ShortPuschCrc
+{
+    uint32_t* cbCrc;
+    uint32_t* tbCrc;
+    uint32_t* payload;
+    const uint32_t* input;
+    unsigned bytes;
+    bool reverseBytes;
+};
+#endif
+
 struct puschRxCrcDecodeDescr
 {
     uint32_t*          pOutputCBCRCs;
@@ -27,6 +39,9 @@ struct puschRxCrcDecodeDescr
     const PerTbParams* pTbPrmsArray;
     bool               reverseBytes;
     uint16_t           schUserIdxs[MAX_N_TBS_PER_CELL_GROUP_SUPPORTED];
+#if defined(__HIP_PLATFORM_AMD__)
+    ShortPuschCrc      shortBlock;
+#endif
 };
 typedef struct puschRxCrcDecodeDescr puschRxCrcDecodeDescr_t;
 
@@ -60,5 +75,8 @@ private:
     // class state modifed by setup saved in data member
     bool       m_reverseBytes;  // option to reverse order of bytes in each word before computing the CRC
     CUfunction m_cbCrcKernelFunc;
+#if defined(__HIP_PLATFORM_AMD__)
+    CUfunction m_shortCrcKernelFunc;
+#endif
     CUfunction m_tbCrcKernelFunc;
 };

@@ -2288,7 +2288,7 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
 #if defined(__HIP_PLATFORM_AMD__)
         const auto& soft = m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH];
         if (setupRateMatchStatus == CUPHY_STATUS_SUCCESS && !m_cudaGraphModeEnabled && measureWithFrontLoadedDmrs() &&
-            m_nUes == 1 && m_nSchUes == 1 && m_ldpcPrms.useHalf && soft.nCfgs == 1 &&
+            m_nUes == 1 && m_nSchUes == 1 && m_ldpcPrms.useHalf && m_pHarqBuffers && soft.nCfgs == 1 &&
             !m_rateMatchLaunchCfg.enableResetBuffer && !m_rateMatchLaunchCfg.enableClampBuffer)
         {
             const auto& rm = *reinterpret_cast<const puschRxRateMatchDescr_t*>(dynCpuDescrStartAddrs[PUSCH_RATE_MATCH]);
