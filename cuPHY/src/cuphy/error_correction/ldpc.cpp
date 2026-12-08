@@ -976,18 +976,31 @@ cuphyStatus_t decoder::get_launch_config(cuphyLDPCDecodeLaunchConfig_t& launchCo
             }
             const int blockLimit = max_shmem_per_block_optin();
 
+            // Preserve the shared decoder when its launch fits. The row-dependent
+            // fallback is a hard-output candidate for full BG2.
+            const bool allowRowDependent = config.BG == 2 && config.num_parity_nodes == 42 &&
+                                           !(config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS);
             for(const auto candidate : {LDPC_ALGO_SHM_INDEX_FP_DESC_DYN,
+                                        LDPC_ALGO_REG_INDEX_FP_DESC_DYN_ROW_DEP,
                                         LDPC_ALGO_REG_INDEX_FP_DESC_DYN})
             {
+                const bool rowDependent = candidate == LDPC_ALGO_REG_INDEX_FP_DESC_DYN_ROW_DEP;
+                if(rowDependent && !allowRowDependent)
+                {
+                    continue;
+                }
                 const auto& algorithm = algos_[candidate];
                 if(!algorithm)
                 {
                     continue;
                 }
 
-                // Both implementations validate the configuration while
-                // constructing their actual TB kernel and launch geometry.
                 const auto status = algorithm->get_launch_config(*this, launchConfig);
+                if(rowDependent && (status == CUPHY_STATUS_UNSUPPORTED_CONFIG ||
+                                    (status == CUPHY_STATUS_SUCCESS && !launchConfig.kernel_args[1])))
+                {
+                    continue;
+                }
                 if(status != CUPHY_STATUS_SUCCESS)
                 {
                     return status;
