@@ -358,6 +358,151 @@ __device__ __forceinline__ void bg2_process_row(
     message.store(state);
 }
 
+// Register-resident previous edge messages for the short, fixed BG2 schedules.
+// The same Z-lane workgroup and shared APP layout serve the loader and both output paths.
+template<int Row, int Rows>
+struct Bg2Messages
+{
+    static constexpr int Updated = update_row_degree<2, Row>::value;
+    word_t values[(Updated + 1) / 2];
+    Bg2Messages<Row + 1, Rows> next;
+};
+
+template<int Rows>
+struct Bg2Messages<Rows, Rows> {};
+
+struct Bg2Minima
+{
+    unsigned first;
+    unsigned second;
+};
+
+template<int Begin, int End, int Degree>
+__device__ __forceinline__ Bg2Minima bg2_minima(const unsigned (&magnitude)[Degree])
+{
+    if constexpr (End == Begin + 1)
+        return {magnitude[Begin], 0x7fff};
+    else
+    {
+        constexpr int Middle = (Begin + End) / 2;
+        const auto a = bg2_minima<Begin, Middle>(magnitude);
+        const auto b = bg2_minima<Middle, End>(magnitude);
+        return {min(a.first, b.first), min(max(a.first, b.first), min(a.second, b.second))};
+    }
+}
+
+template<int Degree, int Updated>
+__device__ __forceinline__ void bg2_update_edges(word_t (&app)[(Degree + 1) / 2],
+                                                word_t (&messages)[(Updated + 1) / 2],
+                                                const __half2& normalization)
+{
+    constexpr int Pairs = (Updated + 1) / 2;
+#pragma unroll
+    for (int i = 0; i < Pairs; ++i)
+        app[i].f16x2 = __hsub2(app[i].f16x2, messages[i].f16x2);
+
+    unsigned magnitude[Degree], sign[Degree];
+    unsigned parity = 0, largest = 0;
+#pragma unroll
+    for (int edge = 0; edge < Degree; ++edge)
+    {
+        const unsigned bits = (app[edge / 2].u32 >> (16 * (edge & 1))) & 0xffffu;
+        magnitude[edge] = bits & 0x7fffu;
+        // The platform's split-sign operator compares with <= 0, including positive zero.
+        sign[edge] = (bits == 0) ? 0x8000u : (bits & 0x8000u);
+        parity ^= sign[edge];
+        largest = max(largest, magnitude[edge]);
+    }
+
+    word_t norm;
+    norm.f16x2 = normalization;
+    if (largest >= 0x7c00u || norm.u16x2.x != norm.u16x2.y || norm.u16x2.x > 0x3c00u)
+    {
+        // Retain the platform's sequential unordered comparisons and lane-specific scaling.
+        using Context = cC2V_row_context<__half, sign_dst_fp_t, min_sum_update_half_0, c2v_storage_t>;
+        Context context(normalization, app, std::integral_constant<int, Degree>{});
+        context.template extract<Degree, Updated, false>(messages);
+    }
+    else
+    {
+        // Unsigned ordering of finite binary16 magnitudes is their numeric ordering. A
+        // repeated minimum makes both minima equal, so selecting by value preserves ties.
+        const auto minima = bg2_minima<0, Degree>(magnitude);
+        word_t scaled;
+        scaled.u16x2.x = minima.first;
+        scaled.u16x2.y = minima.second;
+        scaled.f16x2 = __hmul2(scaled.f16x2, normalization);
+#pragma unroll
+        for (int edge = 0; edge < Updated; ++edge)
+        {
+            const unsigned value = (magnitude[edge] == minima.first ? scaled.u16x2.y : scaled.u16x2.x) |
+                                   (parity ^ sign[edge]);
+            if (edge & 1)
+                messages[edge / 2].u16x2.y = value;
+            else
+                messages[edge / 2].u16x2.x = value;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Pairs; ++i)
+        app[i].f16x2 = __hadd2(app[i].f16x2, messages[i].f16x2);
+    // An isolated extension stays in APP. No previous message is subtracted on that edge.
+    if constexpr (Degree != Updated && (Updated & 1))
+        messages[Pairs - 1] = set_high_zero(messages[Pairs - 1]);
+}
+
+template<int Z, int Row, int Edge>
+__device__ __forceinline__ unsigned bg2_app_index(unsigned lane)
+{
+    return vnode_base_offset<2, Z, Row, Edge>::value +
+           ((lane + vnode_shift_mod<2, Z, Row, Edge>::value) & (Z - 1));
+}
+
+template<int Edge, int Count, typename Fn>
+__device__ __forceinline__ void bg2_each_edge(Fn fn)
+{
+    if constexpr (Edge < Count)
+    {
+        fn(std::integral_constant<int, Edge>{});
+        bg2_each_edge<Edge + 1, Count>(fn);
+    }
+}
+
+template<int Z, int Row, int Rows>
+__device__ __forceinline__ void bg2_fixed_rows(uint16_t* shared, Bg2Messages<Row, Rows>& state, const __half2& norm)
+{
+    if constexpr (Row < Rows)
+    {
+        constexpr int Degree = row_degree<2, Row>::value;
+        constexpr int Updated = update_row_degree<2, Row>::value;
+        const unsigned lane = threadIdx.x;
+        word_t app[(Degree + 1) / 2]{};
+        bg2_each_edge<0, Degree>([&](auto edge) {
+            constexpr int i = decltype(edge)::value;
+            const uint16_t v = shared[bg2_app_index<Z, Row, i>(lane)];
+            if constexpr (i & 1) app[i / 2].u16x2.y = v;
+            else                 app[i / 2].u16x2.x = v;
+        });
+        bg2_update_edges<Degree, Updated>(app, state.values, norm);
+        bg2_each_edge<0, Updated>([&](auto edge) {
+            constexpr int i = decltype(edge)::value;
+            shared[bg2_app_index<Z, Row, i>(lane)] = (i & 1) ? app[i / 2].u16x2.y : app[i / 2].u16x2.x;
+        });
+        __syncthreads();
+        bg2_fixed_rows<Z, Row + 1>(shared, state.next, norm);
+    }
+}
+
+template<int Z, int Rows>
+__device__ __forceinline__ void bg2_fixed_decode(char* shared, const cuphyLDPCDecodeConfigDesc_t& cfg)
+{
+    static_assert((Z & (Z - 1)) == 0);
+    Bg2Messages<0, Rows> state{};
+#pragma unroll 1
+    for (int iteration = 0; iteration < cfg.max_iterations; ++iteration)
+        bg2_fixed_rows<Z, 0>(reinterpret_cast<uint16_t*>(shared), state, cfg.norm.f16x2);
+}
+
 __device__ void bg2_decode_rows(char* shared, const cuphyLDPCDecodeConfigDesc_t& cfg,
                                 const app_loc_t<2>::bg_desc_t& graph)
 {
@@ -419,7 +564,15 @@ void ldpc2_BG2_shm_index_fp_desc_dyn_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_lo
     //------------------------------------------------------------------
     // Perform iterations
 #if defined(__gfx936__)
-    bg2_decode_rows(smem, decodeDesc.config, bgdesc);
+    const auto& cfg = decodeDesc.config;
+    if (cfg.Z == 32 && cfg.num_parity_nodes == 5)
+        bg2_fixed_decode<32, 5>(smem, cfg);
+    else if (cfg.Z == 64 && cfg.num_parity_nodes == 7)
+        bg2_fixed_decode<64, 7>(smem, cfg);
+    else if (cfg.Z == 128 && cfg.num_parity_nodes == 12)
+        bg2_fixed_decode<128, 12>(smem, cfg);
+    else
+        bg2_decode_rows(smem, cfg, bgdesc);
 #else
     kernel_config_t::sched_t sched(smem,
                                    decodeDesc.config,
