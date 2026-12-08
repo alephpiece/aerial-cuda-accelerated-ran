@@ -34,6 +34,10 @@
 // for memory tracing
 #include "memtrace.h"
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include <optional>
+#endif
+
 #define LLR_FP16
 #define FRONT_END_DESCR 1
 
@@ -412,6 +416,11 @@ private:
 
     // kernel launch for early-HARQ full slot proc or post-frontloaded DMRS full slot proc
     void fullSlotKernelLaunch();
+    bool measureWithFrontLoadedDmrs() const;
+    void launchFullSlotMeasurements();
+#if defined(__HIP_PLATFORM_AMD__)
+    std::optional<cudaStream_t> m_preparedStream;
+#endif
 
     // pipeline inputs
     cuphyTensorPrm_t  m_tPrmDataRx;

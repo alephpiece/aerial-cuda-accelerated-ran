@@ -4627,6 +4627,17 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
         return status;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Prepare private memory on the actual processing stream while Setup-P2
+    // runs. Its first-use cost belongs to this slot, including on stream changes.
+    if (m_subSlotProcessingFrontLoadedDmrsEnabled && !m_earlyHarqModeEnabled &&
+        !(pDynPrm->procModeBmsk & PUSCH_PROC_MODE_FULL_SLOT_GRAPHS) &&
+        (!m_preparedStream || *m_preparedStream != phase1Stream))
+    {
+        CUDA_CHECK_EXCEPTION(cuphyHipPreparePuschStream(phase1Stream));
+        m_preparedStream = phase1Stream;
+    }
+#endif
     setupCmnPhase2(pDynPrm);
 
     const bool graphModeRequested = (pDynPrm->procModeBmsk & PUSCH_PROC_MODE_FULL_SLOT_GRAPHS) ? true : false;
@@ -4702,7 +4713,7 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
                    m_cuphyPuschCellGrpDynPrm.nUeGrps * sizeof(cuphyPuschRxUeGrpPrms_t);
     }
     const bool sparseChEst = dynBytes < m_kernelDynDescr.byteCount() &&
-        !m_subSlotProcessingFrontLoadedDmrsEnabled && !m_cudaGraphModeEnabled &&
+        (!m_subSlotProcessingFrontLoadedDmrsEnabled || measureWithFrontLoadedDmrs()) && !m_cudaGraphModeEnabled &&
         !m_chEstSettings.puschrxChestFactorySettingsFilename &&
         m_chEstSettings.chEstAlgo != PUSCH_CH_EST_ALGO_TYPE_RKHS;
     if (sparseChEst)
@@ -5617,6 +5628,8 @@ void PuschRx::subSlotKernelLaunch()
 
     if((m_subSlotProcessingFrontLoadedDmrsEnabled) && (!m_earlyHarqModeEnabled))
     {
+        if (measureWithFrontLoadedDmrs())
+            launchFullSlotMeasurements();
         return;
     }
 
@@ -5779,6 +5792,64 @@ void PuschRx::subSlotKernelLaunch()
     m_G2streamPool.join(phase1Stream);
 #endif
 
+}
+
+// In single-stream mode the front-loaded pilot pass already produced H,
+// noise power and inverse error variances. RSSI reads pilot symbols only.
+bool PuschRx::measureWithFrontLoadedDmrs() const
+{
+#if defined(__HIP_PLATFORM_AMD__) && !defined(PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH)
+    return m_subSlotProcessingFrontLoadedDmrsEnabled && !m_earlyHarqModeEnabled &&
+           !m_chEstSettings.enableWeightedAverageCfo && !m_chEstSettings.enableDftSOfdm &&
+           m_nUciUes == 0;
+#else
+    return false;
+#endif
+}
+
+void PuschRx::launchFullSlotMeasurements()
+{
+    if((!m_subSlotProcessingFrontLoadedDmrsEnabled)||(!m_earlyHarqModeEnabled))
+    {
+
+        //if(m_cmnPrms.rssiSymLocBmsk)//TODO:revisit this when enable RSSI
+        /*Note: rssiSymLocBmsk for a given slot could be 0 even though enableRssiMeasurement is set,
+         in such a case the launch below of RSSI kernel would fail*/
+        if(m_chEstSettings.enableRssiMeasurement)
+        {
+            for(uint32_t hetCfgIdx = 0; hetCfgIdx < m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs; ++hetCfgIdx)
+            {
+#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
+                cudaStream_t stream = m_G1streamPool.current_stream().handle();
+#else
+                cudaStream_t stream = phase1Stream;
+#endif
+                const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[hetCfgIdx].kernelNodeParamsDriver;
+                CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, stream));
+#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
+                m_G1streamPool.advance();
+#endif
+            }
+        }
+
+        if((m_chEstSettings.enableSinrMeasurement) && (!m_chEstSettings.enableWeightedAverageCfo))
+        {
+            for(uint32_t hetCfgIdx = 0; hetCfgIdx < m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs; ++hetCfgIdx)
+            {
+                const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[hetCfgIdx].kernelNodeParamsDriver;
+
+#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
+                cudaStream_t stream = m_G1streamPool.current_stream().handle();
+#else
+                    cudaStream_t stream = phase1Stream;
+#endif
+                CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, stream));
+#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
+                m_G1streamPool.advance();
+#endif
+            }
+        }
+    }
 }
 
 void PuschRx::fullSlotKernelLaunch()
@@ -6068,47 +6139,8 @@ void PuschRx::fullSlotKernelLaunch()
     }
 
 
-    if((!m_subSlotProcessingFrontLoadedDmrsEnabled)||(!m_earlyHarqModeEnabled))
-    {
-
-        //if(m_cmnPrms.rssiSymLocBmsk)//TODO:revisit this when enable RSSI
-        /*Note: rssiSymLocBmsk for a given slot could be 0 even though enableRssiMeasurement is set,
-         in such a case the launch below of RSSI kernel would fail*/
-        if(m_chEstSettings.enableRssiMeasurement)
-        {
-            for(uint32_t hetCfgIdx = 0; hetCfgIdx < m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs; ++hetCfgIdx)
-            {
-#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
-                cudaStream_t stream = m_G1streamPool.current_stream().handle();
-#else
-                cudaStream_t stream = phase1Stream;
-#endif
-                const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[hetCfgIdx].kernelNodeParamsDriver;
-                CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, stream));
-#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
-                m_G1streamPool.advance();
-#endif
-            }
-        }
-
-        if((m_chEstSettings.enableSinrMeasurement) && (!m_chEstSettings.enableWeightedAverageCfo))
-        {
-            for(uint32_t hetCfgIdx = 0; hetCfgIdx < m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs; ++hetCfgIdx)
-            {
-                const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[hetCfgIdx].kernelNodeParamsDriver;
-
-#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
-                cudaStream_t stream = m_G1streamPool.current_stream().handle();
-#else
-                    cudaStream_t stream = phase1Stream;
-#endif
-                CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, stream));
-#ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
-                m_G1streamPool.advance();
-#endif
-            }
-        }
-    }
+    if (!measureWithFrontLoadedDmrs())
+        launchFullSlotMeasurements();
 
 #ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
         m_G1streamPool.join(phase1Stream);

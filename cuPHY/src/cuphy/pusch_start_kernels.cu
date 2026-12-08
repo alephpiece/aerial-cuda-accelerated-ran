@@ -210,6 +210,15 @@ void StartKernels::setDeviceGraphLaunchKernelParams(cuphyPuschRxDglLaunchCfg_t* 
 #if defined(__HIP_PLATFORM_AMD__)
 namespace
 {
+// A single wave requests the per-thread private segment used by the
+// gfx936 front end. The runtime provisions it on first use of each queue.
+__global__ void prepare_pusch_stream(unsigned offset)
+{
+    volatile uint32_t scratch[128];
+    scratch[offset] = threadIdx.x;
+    (void)scratch[offset];
+}
+
 constexpr size_t PuschInitThreads = 128;
 constexpr size_t PuschInitTile = PuschInitThreads * sizeof(uint4);
 
@@ -241,6 +250,12 @@ __global__ void initialize_pusch_regions(CuphyHipPuschInitialization batch)
     }
 }
 } // namespace
+
+hipError_t cuphyHipPreparePuschStream(hipStream_t stream)
+{
+    prepare_pusch_stream<<<1, 64, 0, stream>>>(0);
+    return hipGetLastError();
+}
 
 hipError_t cuphyHipInitializePusch(CuphyHipPuschInitialization batch, hipStream_t stream)
 {
