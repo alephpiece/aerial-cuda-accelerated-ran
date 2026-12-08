@@ -52,10 +52,9 @@ __device__ bool recover(const uint16_t* llr, uint8_t* punctured, unsigned z)
 }
 
 template <int Row>
-__device__ bool rowConflicts(const uint16_t* llr, const uint8_t* punctured, unsigned z, int rows)
+__device__ bool rowConflicts(const uint16_t* llr, const uint8_t* punctured, unsigned z)
 {
     if constexpr (Row == 1 || Row == 3) return false;
-    if (Row >= rows) return false;
     constexpr int last = row_degree<2, Row>::value - 1;
     // Beyond the four core checks, the final edge fixes a unique parity
     // bit even when rate matching omitted its observation.
@@ -64,11 +63,18 @@ __device__ bool rowConflicts(const uint16_t* llr, const uint8_t* punctured, unsi
     return conflicts(llr[index<Row, last>(z)], bit);
 }
 
-template <size_t... Row>
-__device__ bool anyConflict(const uint16_t* llr, const uint8_t* punctured, unsigned z, int rows,
-                            std::index_sequence<Row...>)
+// Stop at the last active check. Inactive extension rows do no work, and
+// a lane that already found a contradiction can go straight to the CTA vote.
+template <int Row = 0>
+__device__ __forceinline__ bool anyConflict(const uint16_t* llr, const uint8_t* punctured,
+                                            unsigned z, int rows)
 {
-    return (rowConflicts<Row>(llr, punctured, z, rows) | ...);
+    if constexpr (Row < max_parity_nodes<2>::value)
+    {
+        if (Row >= rows) return false;
+        return rowConflicts<Row>(llr, punctured, z) || anyConflict<Row + 1>(llr, punctured, z, rows);
+    }
+    return false;
 }
 
 __device__ inline bool recoverCodeword(uint16_t* llr, const cuphyLDPCDecodeConfigDesc_t& cfg)
@@ -89,8 +95,7 @@ __device__ inline bool recoverCodeword(uint16_t* llr, const cuphyLDPCDecodeConfi
     bad |= recover<1>(llr, punctured, z);
     bad |= recover<3>(llr, punctured, z);
     __syncthreads();
-    bad |= anyConflict(llr, punctured, z, cfg.num_parity_nodes,
-                       std::make_index_sequence<max_parity_nodes<2>::value>{});
+    bad |= anyConflict(llr, punctured, z, cfg.num_parity_nodes);
     if (__syncthreads_or(bad)) return false;
 
     // Only the systematic hard bits are consumed. Keep all observations
