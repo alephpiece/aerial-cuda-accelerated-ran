@@ -26,11 +26,6 @@
 #define PDSCH_TB_INPUT_ON_GPU 0 //FIXME set to 1 if you want to test the TB buffers in GPU mode for cuPHY standalone
 
 using namespace cuphy;
-using Clock     = std::chrono::high_resolution_clock;
-using TimePoint = std::chrono::time_point<Clock>;
-template <typename T, typename unit>
-    using duration = std::chrono::duration<T, unit>;
-
 /**
  *  @brief Print usage information for the DL pipeline example.
  */
@@ -691,9 +686,8 @@ int main(int argc, char* argv[])
     /* PdschTx::Run for all num_cells pipelines will be timed on streams[0].handle() CUDA stream (note, that is NOT stream 0).
     Have that stream wait for all other streams to complete their work too. */
 
-    TimePoint timePtStartSetup, timePtStopSetup;
-    TimePoint timePtStartRun, timePtStopRun;
-    duration<float, std::micro> elapsedTimeDurationUs;
+    timespec timePtStartSetup{}, timePtStopSetup{};
+    timespec timePtStartRun{}, timePtStopRun{};
     typedef enum _elapsedTypes
     {
         ELAPSED_CPU_SETUP = 0,
@@ -771,7 +765,10 @@ int main(int argc, char* argv[])
         }
 
         gpu_us_delay(delayUs, 0, streams[0].handle());
-        CUDA_CHECK(cudaEventRecord(start_streams_event, streams[0].handle()));
+        if (num_pdsch_objects > 1)
+        {
+            CUDA_CHECK(cudaEventRecord(start_streams_event, streams[0].handle()));
+        }
 
         for(int iter = 0; iter < num_iterations; iter++)
         {
@@ -794,9 +791,9 @@ int main(int argc, char* argv[])
 
                 if (time_setup_mode != 0) { // If time_setup_mode is 1 or 2, it is timed
                     int grouped_cell_index = (group_cells) ? idxSlot : idxSlot * num_cells + i;
-                    timePtStartSetup = Clock::now();
+                    nvlog_gettime(&timePtStartSetup);
                     cuphyStatus_t status = cuphySetupPdschTx(pdsch_handle[i], &pdsch_dyn_params[grouped_cell_index], nullptr);
-                    timePtStopSetup = Clock::now();
+                    nvlog_gettime(&timePtStopSetup);
                     if(status != CUPHY_STATUS_SUCCESS)
                     {
                        if (pdsch_dyn_params[grouped_cell_index].pStatusInfo->status == cuphyPdschStatusType_t::CUPHY_PDSCH_STATUS_UNSUPPORTED_MAX_ER_PER_CB) {
@@ -811,9 +808,9 @@ int main(int argc, char* argv[])
                 if (time_setup_mode != 1)
                 {
 
-                    timePtStartRun = Clock::now();
+                    nvlog_gettime(&timePtStartRun);
                     cuphyStatus_t status = cuphyRunPdschTx(pdsch_handle[i], pdsch_proc_mode);
-                    timePtStopRun = Clock::now();
+                    nvlog_gettime(&timePtStopRun);
                     if(status != CUPHY_STATUS_SUCCESS)
                     {
                         NVLOGF_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Pipeline {}: Error! cuphyRunPdschTx(): {}", i, cuphyGetErrorString(status));
@@ -828,10 +825,8 @@ int main(int argc, char* argv[])
                     CUDA_CHECK(cudaEventRecord(stop_streams_events[i], strm_handle));
                     CUDA_CHECK(cudaStreamWaitEvent(streams[0].handle(), stop_streams_events[i], 0));
                 }
-                elapsedTimeDurationUs = timePtStopSetup - timePtStartSetup;
-                elapsedTimeUsSetup    += elapsedTimeDurationUs.count(); // accumulate for all PDSCH objects (e.g., if running without -g on a single thread)
-                elapsedTimeDurationUs = timePtStopRun - timePtStartRun;
-                elapsedTimeUsRun      += elapsedTimeDurationUs.count(); // accumulate fo all PDSCH objects
+                elapsedTimeUsSetup += nvlog_timespec_interval(&timePtStartSetup, &timePtStopSetup) * 1e-3;
+                elapsedTimeUsRun   += nvlog_timespec_interval(&timePtStartRun, &timePtStopRun) * 1e-3;
             }
 
             cuphy_timer.record_end(streams[0].handle());
@@ -845,7 +840,10 @@ int main(int argc, char* argv[])
             }
 
             gpu_us_delay(delayUs, 0, streams[0].handle()); // 10ms delay kernel. Can update/comment out.
-            CUDA_CHECK(cudaEventRecord(start_streams_event, streams[0].handle()));
+            if (num_pdsch_objects > 1)
+            {
+                CUDA_CHECK(cudaEventRecord(start_streams_event, streams[0].handle()));
+            }
         }
         total_time_slot[idxSlot] = total_time / num_iterations;
 
