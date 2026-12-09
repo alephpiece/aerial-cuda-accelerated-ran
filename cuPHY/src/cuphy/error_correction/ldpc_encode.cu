@@ -307,7 +307,7 @@ __device__ void multiply_info_parallel_edges(int bg, uint32_t kb, const uint32_t
 #endif
 
 // ldpc_encode_in_bit_kernel()
-template <typename DType, uint32_t Z, bool ParallelEdges, bool Prefilled = false>
+template <typename DType, uint32_t Z, bool ParallelEdges, bool Prefilled = false, bool Replicated = false>
 __device__ __forceinline__ void encodePdschCodeBlock(const ldpcEncodeDescr_t& desc, DType* sbuf)
 {
     if (blockIdx.y >= desc.num_TBs) return;
@@ -460,7 +460,8 @@ __device__ __forceinline__ void encodePdschCodeBlock(const ldpcEncodeDescr_t& de
 
         // Step 5. Store the resulting code block segment from the on-chip SMEM to GMEM
 #if defined(__HIP_PLATFORM_AMD__)
-        store_encode_words<Z>(desc.output[blockIdx.y], sbuf, c, Kb + num_rows, puncture);
+        if (!Replicated || blockIdx.z == 0)
+            store_encode_words<Z>(desc.output[blockIdx.y], sbuf, c, Kb + num_rows, puncture);
 #else
         store_from_smem_to_gmem<DType, remainder>(Z,
                                                   num_tdbv,
@@ -482,7 +483,61 @@ __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDesc
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+// Single CB, RV0, no circular-buffer wrap, contiguous PRBs, full data symbols.
+// Each QPSK tile rebuilds the CB in LDS and writes its own resource elements.
 template<uint32_t Z>
+__global__ void pdsch_single_cb_qpsk_kernel(const __grid_constant__ crcEncodeDescr_t crc_desc,
+                                           const __grid_constant__ ldpcEncodeDescr_t ldpc_desc,
+                                           const pdschDmrsDescr_t* dmrs_desc)
+{
+    constexpr unsigned threads = PDSCH_FUSED_ENCODE_THREADS;
+    const auto& tb = crc_desc.d_tbPrmsArray[0];
+    const unsigned qam_tiles = (tb.max_REs + threads - 1) / threads;
+    if (blockIdx.z >= qam_tiles)
+    {
+        pdsch_device::pdschDmrsTile<false, __half2>(dmrs_desc, 0, blockIdx.z - qam_tiles);
+        return;
+    }
+
+    extern __shared__ uint32_t sbuf[];
+    crc::buildPdschCodeBlock<true, true>(crc_desc, sbuf);
+    __syncthreads();
+    encodePdschCodeBlock<uint32_t, Z, true, true, true>(ldpc_desc, sbuf);
+    __syncthreads();
+
+    constexpr unsigned qams_per_gold_word = 16;
+    __shared__ uint32_t gold[threads / qams_per_gold_word];
+    if (threadIdx.x < threads / qams_per_gold_word)
+    {
+        const unsigned word = blockIdx.z * (threads / qams_per_gold_word) + threadIdx.x;
+        gold[threadIdx.x] = tb.cinit == 0 ? GOLD_1_SEQ_LUT[word] : descrambling::gold32(tb.cinit, word * 32);
+    }
+    __syncthreads();
+    const unsigned qam = blockIdx.z * threads + threadIdx.x;
+    if (qam >= tb.max_REs)
+        return;
+
+    // RV0 starts at the first unpunctured word. Skip the filler interval in each interleaved bit plane.
+    const uint32_t* encoded = sbuf + CUPHY_LDPC_NUM_PUNCTURED_NODES * (Z / 32);
+    const unsigned filler_start = tb.K - CUPHY_LDPC_NUM_PUNCTURED_NODES * Z - tb.F;
+    const auto bit = [&](unsigned index) {
+        const unsigned position = index < filler_start ? index : index + tb.F;
+        return (encoded[position >> 5] >> (position & 31)) & 1u;
+    };
+    const unsigned bits = (bit(qam) | (bit(tb.max_REs + qam) << 1)) ^
+                          (gold[threadIdx.x / qams_per_gold_word] >> (2 * (threadIdx.x % qams_per_gold_word)));
+    const auto& dmrs = dmrs_desc->dmrs_params[0];
+    const unsigned re_per_symbol = dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB;
+    const unsigned symbol = (dmrs.data_sym_loc >> (4 * (qam / re_per_symbol))) & 15;
+    const unsigned layer = calculate_layer_id(dmrs.port_ids[0], dmrs.n_scid, dmrs.nlAbove16);
+    const unsigned destination = (layer * OFDM_SYMBOLS_PER_SLOT + symbol) * dmrs.num_BWP_PRBs * CUPHY_N_TONES_PER_PRB +
+                                 dmrs.start_Rb * CUPHY_N_TONES_PER_PRB + qam % re_per_symbol;
+    const float scale = 0.707106781186547f * dmrs.beta_qam;
+    reinterpret_cast<__half2*>(dmrs.cell_output_tensor_addr)[destination] =
+        make_complex<__half2>::create((bits & 1) ? -scale : scale, (bits & 2) ? -scale : scale);
+}
+
+template<uint32_t Z, bool FoldTbCrc>
 __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t crc_desc,
                                       const __grid_constant__ ldpcEncodeDescr_t ldpc_desc,
                                       const pdschDmrsDescr_t* dmrs_desc)
@@ -495,6 +550,26 @@ __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t c
     }
 
     extern __shared__ uint32_t sbuf[];
+    // Only the last code block consumes the TB CRC. For short, segmented
+    // TBs this CTA can reduce all words while the other CTAs encode.
+    if constexpr (FoldTbCrc)
+    {
+        if (blockIdx.x + 1 == code_blocks)
+        {
+            const unsigned bytes = crc_desc.d_tbPrmsArray[0].tbSize;
+            const unsigned padded_bytes = bytes + 3; // reserved TB CRC field
+            const unsigned words = (padded_bytes + 3) / 4;
+            const unsigned shift_bytes = words * 4 - padded_bytes;
+            uint32_t part = 0;
+            for (unsigned word = threadIdx.x; word < words; word += blockDim.x)
+                part ^= crc::pdschTbCrcWord<true>(crc_desc.d_inputTransportBlocks, bytes, word,
+                                                  words, shift_bytes, crc_desc.reverseBytes, crc::G_CRC_24_A);
+            part = crc::xorReductionWarpShared<uint32_t>(part, sbuf);
+            if (threadIdx.x == 0)
+                atomicXor(crc_desc.d_tbCRCs, crc_desc.reverseBytes ? __brev(part) >> 8 : part);
+            __syncthreads();
+        }
+    }
     crc::buildPdschCodeBlock<true>(crc_desc, sbuf);
     __syncthreads();
     encodePdschCodeBlock<uint32_t, Z, true, true>(ldpc_desc, sbuf);
@@ -530,11 +605,20 @@ int get_encode_cta_size(int Z, int num_rows)
 } // namespace ldpc
 
 #if defined(__HIP_PLATFORM_AMD__)
+template<unsigned Z>
+static void* fusedPdschKernel(bool fold_tb_crc, unsigned qpsk_tiles)
+{
+    if (qpsk_tiles)
+        return reinterpret_cast<void*>(ldpc::pdsch_single_cb_qpsk_kernel<Z>);
+    return fold_tb_crc ? reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, true>)
+                       : reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false>);
+}
+
 bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
                            const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
-                           const cuphyPdschDmrsLaunchConfig& dmrs)
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles)
 {
     const auto& cb = crc.m_kernelNodeParams[1];
     const auto& ld = enc.m_kernelNodeParams;
@@ -547,7 +631,7 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     MemtraceDisableScope md;
 #define PDSCH_FUSED_Z(Z) \
     case Z: \
-        status = cudaGetFuncBySymbol(&kernel, reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z>)); \
+        status = cudaGetFuncBySymbol(&kernel, fusedPdschKernel<Z>(fold_tb_crc, qpsk_tiles)); \
         break;
     switch (z)
     {
@@ -561,14 +645,17 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     if (status != cudaSuccess)
         return false;
 
-    constexpr unsigned threads = 512;
+    constexpr unsigned threads = PDSCH_FUSED_ENCODE_THREADS;
     static_assert(threads >= pdsch_device::DMRS_TILE_THREADS);
     args[0] = &raw_crc;
     args[1] = ld.kernelParams[0];
     args[2] = dmrs_node.kernelParams[0];
     node = ld;
     node.func = kernel;
-    node.gridDimX += dmrs_node.gridDimX;
+    if (qpsk_tiles)
+        node.gridDimZ = qpsk_tiles + dmrs_node.gridDimX;
+    else
+        node.gridDimX += dmrs_node.gridDimX;
     node.blockDimX = threads;
     node.sharedMemBytes = std::max(crc::pdschCodeBlockCrcSharedBytes(threads), ld.sharedMemBytes);
     node.kernelParams = args;

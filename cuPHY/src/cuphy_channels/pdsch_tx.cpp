@@ -49,11 +49,23 @@
 using namespace cuphy;
 
 #if defined(__HIP_PLATFORM_AMD__)
+static unsigned singleCbQpskTiles(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
+{
+    constexpr unsigned threads = PDSCH_FUSED_ENCODE_THREADS;
+    constexpr unsigned max_tiles = 8; // Limit duplicated CRC and LDPC work.
+    if (tb.Qm != 2 || tb.Nl != 1 || tb.rv != 0 || dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 ||
+        tb.max_REs == 0 || tb.max_REs > max_tiles * threads || tb.G != 2 * tb.max_REs ||
+        tb.max_REs != dmrs.num_data_symbols * dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB ||
+        tb.K < CUPHY_LDPC_NUM_PUNCTURED_NODES * tb.Zc + tb.F || tb.Ncb < tb.F || tb.G > tb.Ncb - tb.F)
+        return 0;
+    return (tb.max_REs + threads - 1) / threads;
+}
+
 bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
                            const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
-                           const cuphyPdschDmrsLaunchConfig& dmrs);
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles);
 #endif
 
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
@@ -3044,10 +3056,13 @@ cuphyStatus_t PdschTx::RunMultipleCells(const cudaStream_t& cuda_strm, bool ref_
 #if defined(__HIP_PLATFORM_AMD__)
     if (m_fused_stream_ready)
     {
-        if (cell_max_CBs > 1)
+        if (m_raw_tb_crc.func)
             CU_CHECK_EXCEPTION(launch_kernel(m_raw_tb_crc, cuda_strm));
         CU_CHECK_EXCEPTION(launch_kernel(m_fused_crc_ldpc, cuda_strm));
-        runRateMatchingMultipleCells(cuda_strm, ref_check);
+        if (!m_fused_stream_qpsk)
+            runRateMatchingMultipleCells(cuda_strm, ref_check);
+        else if (ref_check)
+            failed_ref_checks += (refCheckModulationMultipleCells(cuda_strm) != 0);
         if (ref_check)
         {
             failed_ref_checks += (refCheckCRCMultipleCells(cuda_strm) != 0);
@@ -3312,11 +3327,18 @@ bool PdschTx::prepareFusedEncode(bool multiple_cbs)
     m_raw_crc = *static_cast<const crcEncodeDescr_t*>(crc.m_desc);
     m_raw_crc.d_inputTransportBlocks = reinterpret_cast<const uint32_t*>(
         d_prepare_crc_input_buffer.get() + tb.tbStartOffset);
+    // Budget at most two 32-bit input words per thread in the last CB CTA.
+    const bool fold_tb_crc = !graph_mode && multiple_cbs &&
+                             expected_bytes <= 2 * PDSCH_FUSED_ENCODE_THREADS * sizeof(uint32_t);
+    const unsigned qpsk_tiles = !graph_mode && !multiple_cbs && scrambling && layer_mapping
+                                    ? singleCbQpskTiles(tb, h_dmrs_params[0]) : 0;
     if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc,
-                               crc, m_ldpc_encode_launch_cfg[0], tb.Zc, *m_dmrs_launch_cfg))
+                               crc, m_ldpc_encode_launch_cfg[0], tb.Zc, *m_dmrs_launch_cfg, fold_tb_crc, qpsk_tiles))
         return false;
+    m_fused_stream_qpsk = qpsk_tiles != 0;
 
-    if (multiple_cbs)
+    m_raw_tb_crc = {};
+    if (multiple_cbs && !fold_tb_crc)
     {
         m_raw_tb_crc = crc.m_kernelNodeParams[0];
         m_raw_tb_crc_arg = &m_raw_crc;

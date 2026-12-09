@@ -30,6 +30,8 @@ struct crcEncodeDescr
 typedef struct crcEncodeDescr crcEncodeDescr_t;
 
 #if defined(__HIP_PLATFORM_AMD__)
+constexpr unsigned PDSCH_FUSED_ENCODE_THREADS = 512;
+
 bool setupPdschRawTbCrc(CUDA_KERNEL_NODE_PARAMS& node);
 #endif
 

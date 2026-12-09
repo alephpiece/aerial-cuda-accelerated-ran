@@ -486,6 +486,7 @@ private:
     bool m_general_graph_launched{};
     bool m_fused_stream_supported{};
     bool m_fused_stream_ready{};
+    bool m_fused_stream_qpsk{};
 
     void createCompactGraphsIfSupported();
     std::unique_ptr<CompactGraph> createCompactGraph(bool include_tb_crc);

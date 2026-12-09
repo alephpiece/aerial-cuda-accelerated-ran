@@ -51,7 +51,27 @@ __device__ inline uint32_t pdschInputWord(const uint32_t* data, uint32_t word, u
     return padded;
 }
 
-template<bool RawSingleTb = false>
+template<bool RawInput>
+__device__ inline uint32_t pdschTbCrcWord(const uint32_t* input, unsigned bytes, unsigned word,
+                                          unsigned words, unsigned shift_bytes, bool reverse_bytes,
+                                          uint32_t polynomial)
+{
+    const auto load = [&](unsigned i) {
+        if constexpr (RawInput)
+            return pdschInputWord(input, i, bytes);
+        return input[i];
+    };
+    const uint32_t previous = word && shift_bytes ? load(word - 1) : 0;
+    const uint64_t pair = (static_cast<uint64_t>(load(word)) << 32) | previous;
+    uint32_t value = pair >> (32 - shift_bytes * 8);
+    if (!RawInput && reverse_bytes)
+        value = swap<32>(__brev(value));
+    const bool last = word + 1 == words;
+    const uint32_t factor = last ? 1 : G_CRC_24_A_P_LUT[G_CRC_24_A_P_LUT_SIZE - words + word + 1];
+    return mulModCRCPolyLUT<uint32_t, 24>(last ? value << 24 : value, factor, G_CRC_24_A_256_LUT, polynomial);
+}
+
+template<bool RawSingleTb = false, bool Replicated = false>
 __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc, uint32_t* shmemBuf)
 {
     uint32_t*          outputCBCRCs = desc.d_cbCRCs;
@@ -106,6 +126,15 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
     const uint8_t*  shmem_CB_input_bytes = (uint8_t*)(shmemBuf + crc::MAX_WORDS_PER_CODE_BLOCK) + ((CB_id * CB_data_byte_size) % 4);
     const uint32_t* CB_input_words       = (((uint32_t*)(d_inputTransportBlocks)) + (total_src_tb_offset + CB_id * CB_data_byte_size) / 4);
     uint8_t*        CB_output_bytes      = d_codeBlocks + sh_total_dst_tb_offset + CB_id * total_CB_data_byte_size;
+    if constexpr (Replicated)
+    {
+        // Additional QPSK tiles only need their private copy of the code block.
+        if (blockIdx.z != 0)
+        {
+            CB_output_bytes = reinterpret_cast<uint8_t*>(shmemBuf);
+            outputCBCRCs = nullptr;
+        }
+    }
 
     uint32_t crcPolyBitSize        = (tbPrmsArray[blockIdx.y].K - tbPrmsArray[blockIdx.y].F) > (MAX_SMALL_A_BITS + SMALL_L_BITS) || tbPrmsArray[blockIdx.y].num_CBs > 1 ? LARGE_L_BITS : SMALL_L_BITS;
     uint32_t codeBlockDataByteSize = (tbPrmsArray[blockIdx.y].K - tbPrmsArray[blockIdx.y].F - crcPolyBitSize + 8 - 1) >> 3;
