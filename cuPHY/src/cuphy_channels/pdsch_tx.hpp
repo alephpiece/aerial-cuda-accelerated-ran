@@ -484,10 +484,14 @@ private:
     CUgraphExec m_compact_exec{};
     bool m_compact_graphs_enabled{};
     bool m_general_graph_launched{};
+    bool m_fused_stream_supported{};
+    bool m_fused_stream_ready{};
 
     void createCompactGraphsIfSupported();
     std::unique_ptr<CompactGraph> createCompactGraph(bool include_tb_crc);
     std::unique_ptr<CompactGraph> instantiateCompactGraph(const CompactGraphParams& params);
+    bool isCompactSingleTbSlot() const;
+    bool prepareFusedEncode(bool multiple_cbs);
     CUgraphExec tryFusedCompactGraph(bool multiple_cbs);
     CUgraphExec updateCompactGraph();
 #endif
