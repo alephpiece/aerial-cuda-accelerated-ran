@@ -386,7 +386,7 @@ cuphyStatus_t launch(
 __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
     extern __shared__ uint32_t shmemBuf[];
-    buildPdschCodeBlock(desc, shmemBuf);
+    buildPdschCodeBlock(desc, shmemBuf, blockIdx.x);
 }
 
 // KERNEL computing CRC of transport block; two levels (block and grid) of

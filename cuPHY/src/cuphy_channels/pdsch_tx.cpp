@@ -3353,7 +3353,9 @@ bool PdschTx::prepareFusedEncode(bool multiple_cbs)
     m_fused_stream_maps_data = qpsk_tiles != 0 || four_layer_res != 0;
 
     m_raw_tb_crc = {};
-    if (multiple_cbs && !fold_tb_crc)
+    if (four_layer_res)
+        m_fused_crc_ldpc.gridDimX += pdschTbCrcBlocks(tb.tbSize, m_fused_crc_ldpc.blockDimX) - 1;
+    else if (multiple_cbs && !fold_tb_crc)
     {
         m_raw_tb_crc = crc.m_kernelNodeParams[0];
         m_raw_tb_crc_arg = &m_raw_crc;

@@ -309,7 +309,7 @@ __device__ void multiply_info_parallel_edges(int bg, uint32_t kb, const uint32_t
 
 // ldpc_encode_in_bit_kernel()
 template <typename DType, uint32_t Z, bool ParallelEdges, bool Prefilled = false, bool Replicated = false>
-__device__ __forceinline__ void encodePdschCodeBlock(const ldpcEncodeDescr_t& desc, DType* sbuf)
+__device__ __forceinline__ void encodePdschCodeBlock(const ldpcEncodeDescr_t& desc, DType* sbuf, unsigned cb)
 {
     if (blockIdx.y >= desc.num_TBs) return;
 
@@ -332,7 +332,7 @@ __device__ __forceinline__ void encodePdschCodeBlock(const ldpcEncodeDescr_t& de
     int C_in_word = desc.input[blockIdx.y].layout().dimensions[1];
 
     // Each thread block processes different code blocks
-    for(int c = blockIdx.x; c < C_in_word; c += gridDim.x)
+    for(int c = cb; c < C_in_word; c += gridDim.x)
     {
         if constexpr (!Prefilled)
         {
@@ -480,7 +480,7 @@ template<typename DType, uint32_t Z, bool ParallelEdges = false>
 __global__ void ldpc_encode_in_bit_kernel(const __grid_constant__ ldpcEncodeDescr_t desc)
 {
     extern __shared__ DType sbuf[];
-    encodePdschCodeBlock<DType, Z, ParallelEdges>(desc, sbuf);
+    encodePdschCodeBlock<DType, Z, ParallelEdges>(desc, sbuf, blockIdx.x);
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -501,9 +501,9 @@ __global__ void pdsch_single_cb_qpsk_kernel(const __grid_constant__ crcEncodeDes
     }
 
     extern __shared__ uint32_t sbuf[];
-    crc::buildPdschCodeBlock<true, true>(crc_desc, sbuf);
+    crc::buildPdschCodeBlock<true, true>(crc_desc, sbuf, blockIdx.x);
     __syncthreads();
-    encodePdschCodeBlock<uint32_t, Z, true, true, true>(ldpc_desc, sbuf);
+    encodePdschCodeBlock<uint32_t, Z, true, true, true>(ldpc_desc, sbuf, blockIdx.x);
     __syncthreads();
 
     constexpr unsigned qams_per_gold_word = 16;
@@ -542,9 +542,8 @@ __global__ void pdsch_single_cb_qpsk_kernel(const __grid_constant__ crcEncodeDes
 // four adjacent bits from each column, and scrambling uses one word per RE.
 template<unsigned Z>
 __device__ void mapFourLayerQam256(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs,
-                                   const uint32_t* encoded)
+                                   const uint32_t* encoded, unsigned cb)
 {
-    const unsigned cb = blockIdx.x;
     const unsigned quotient = tb.max_REs / tb.num_CBs;
     const unsigned split = tb.num_CBs - tb.max_REs % tb.num_CBs;
     const unsigned count = quotient + (cb >= split);
@@ -584,19 +583,67 @@ __device__ void mapFourLayerQam256(const PdschPerTbParams& tb, const PdschDmrsPa
     }
 }
 
+// Every participant publishes its partial CRC before incrementing the count.
+// The last block acquires all contributions and continues with the final CB.
+__device__ bool reducePdschTbCrc(const crcEncodeDescr_t& desc, unsigned bytes, unsigned blocks,
+                                uint32_t* scratch)
+{
+    const unsigned words = (bytes + 6) / 4;
+    const unsigned shift = 4 * words - (bytes + 3);
+    uint32_t part = 0;
+    for (unsigned word = blockIdx.x * blockDim.x + threadIdx.x; word < words; word += blocks * blockDim.x)
+        part ^= crc::pdschTbCrcWord<true>(desc.d_inputTransportBlocks, bytes, word, words, shift,
+                                          desc.reverseBytes, crc::G_CRC_24_A);
+    part = crc::xorReductionWarpShared<uint32_t>(part, scratch);
+    __shared__ bool last;
+    if (threadIdx.x == 0)
+    {
+        uint32_t* state = desc.d_tbCRCs;
+        __hip_atomic_fetch_xor(state, desc.reverseBytes ? __brev(part) >> 8 : part,
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const unsigned prior = __hip_atomic_fetch_add(state, 1u << 24, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        last = (prior >> 24) + 1 == blocks;
+        if (last)
+            __hip_atomic_fetch_and(state, 0xffffffu, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    return last;
+}
+
 template<uint32_t Z, bool FoldTbCrc, bool MapFourLayers = false>
 __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t crc_desc,
                                       const __grid_constant__ ldpcEncodeDescr_t ldpc_desc,
                                       const pdschDmrsDescr_t* dmrs_desc)
 {
     const auto code_blocks = crc_desc.d_tbPrmsArray[0].num_CBs;
-    if (blockIdx.x >= code_blocks)
+    extern __shared__ uint32_t sbuf[];
+    unsigned cb = blockIdx.x;
+    if constexpr (MapFourLayers)
+    {
+        const unsigned bytes = crc_desc.d_tbPrmsArray[0].tbSize;
+        const unsigned blocks = pdschTbCrcBlocks(bytes, blockDim.x);
+        if (blockIdx.x < blocks)
+        {
+            if (!reducePdschTbCrc(crc_desc, bytes, blocks, sbuf))
+                return;
+            cb = code_blocks - 1;
+        }
+        else
+        {
+            cb = blockIdx.x - blocks;
+            if (cb >= code_blocks - 1)
+            {
+                pdsch_device::pdschDmrsTile<false, __half2>(dmrs_desc, 0, cb - (code_blocks - 1));
+                return;
+            }
+        }
+    }
+    else if (cb >= code_blocks)
     {
         pdsch_device::pdschDmrsTile<false, __half2>(dmrs_desc, 0, blockIdx.x - code_blocks);
         return;
     }
 
-    extern __shared__ uint32_t sbuf[];
     // Only the last code block consumes the TB CRC. For short, segmented
     // TBs this CTA can reduce all words while the other CTAs encode.
     if constexpr (FoldTbCrc)
@@ -617,14 +664,14 @@ __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t c
             __syncthreads();
         }
     }
-    crc::buildPdschCodeBlock<true>(crc_desc, sbuf);
+    crc::buildPdschCodeBlock<true>(crc_desc, sbuf, cb);
     __syncthreads();
-    encodePdschCodeBlock<uint32_t, Z, true, true>(ldpc_desc, sbuf);
+    encodePdschCodeBlock<uint32_t, Z, true, true>(ldpc_desc, sbuf, cb);
     if constexpr (MapFourLayers)
     {
         __syncthreads();
         mapFourLayerQam256<Z>(crc_desc.d_tbPrmsArray[0], dmrs_desc->dmrs_params[0],
-                              sbuf + CUPHY_LDPC_NUM_PUNCTURED_NODES * (Z / 32));
+                              sbuf + CUPHY_LDPC_NUM_PUNCTURED_NODES * (Z / 32), cb);
     }
 }
 #endif

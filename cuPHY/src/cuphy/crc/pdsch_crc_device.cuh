@@ -72,16 +72,16 @@ __device__ inline uint32_t pdschTbCrcWord(const uint32_t* input, unsigned bytes,
 }
 
 template<bool RawSingleTb = false, bool Replicated = false>
-__device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc, uint32_t* shmemBuf)
+__device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc, uint32_t* shmemBuf, unsigned cb)
 {
     uint32_t*          outputCBCRCs = desc.d_cbCRCs;
     const PdschPerTbParams* tbPrmsArray  = desc.d_tbPrmsArray;
     bool               reverseBytes = desc.reverseBytes;
     uint32_t*          tbCRCs       = desc.d_tbCRCs;
 
-    // exit if blockIdx.x is less than number of code blocks for current transport block or for TBs whose cells are in testing mode
-    uint32_t codeBlockIdx = blockIdx.x + tbPrmsArray[blockIdx.y].firstCodeBlockIndex;
-    if((blockIdx.x >= tbPrmsArray[blockIdx.y].num_CBs) || (tbPrmsArray[blockIdx.y].testModel != 0))
+    // Skip unused CB slots in the grid and TBs generated in test mode.
+    uint32_t codeBlockIdx = cb + tbPrmsArray[blockIdx.y].firstCodeBlockIndex;
+    if((cb >= tbPrmsArray[blockIdx.y].num_CBs) || (tbPrmsArray[blockIdx.y].testModel != 0))
         return;
 
     // Shared memory for CRC xor-based reduction of partial results
@@ -90,7 +90,7 @@ __device__ __forceinline__ void buildPdschCodeBlock(const crcEncodeDescr_t& desc
     uint8_t* d_codeBlocks                              = desc.d_codeBlocks;
 
     int TB_id = blockIdx.y;
-    int CB_id = blockIdx.x;
+    int CB_id = cb;
 
     uint32_t total_src_tb_offset = (TB_id == 0) ? 0 : tbPrmsArray[TB_id-1].cumulativeTbSizePadding;
 
