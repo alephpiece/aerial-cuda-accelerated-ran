@@ -19,6 +19,24 @@
 
 namespace pdsch_qam
 {
+/* Indexed as {bit 4, bit 2, bit 0}, thus the reverse in the name. */
+static __device__ __constant__ float rev_qam_64[8] = {
+    0.462910049886276,
+    -0.462910049886276,
+    0.77151674981046,
+    -0.77151674981046,
+    0.154303349962092,
+    -0.154303349962092,
+    1.08012344973464,
+    -1.08012344973464
+};
+
+__device__ __inline__ uint32_t map_index_6bits(uint32_t index) {
+    uint32_t masked_index = (index & 0x1) | ((index & 0x4) >> 1) |
+                   ((index & 0x10) >> 2);
+    return masked_index;
+}
+
 static __device__ __constant__ float rev_qam_256[16] = {
     0.383482494,
     -0.383482494,

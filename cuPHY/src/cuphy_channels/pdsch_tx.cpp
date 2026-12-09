@@ -61,24 +61,28 @@ static unsigned singleCbQpskTiles(const PdschPerTbParams& tb, const PdschDmrsPar
     return (tb.max_REs + threads - 1) / threads;
 }
 
-static unsigned fourLayerQam256TileSize(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
+// Four-layer lanes map whole resource elements; three-layer lanes map individual symbols.
+static unsigned pdschQamWorkPerCb(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
 {
-    if (tb.Qm != 8 || tb.Nl != 4 || tb.rv != 0 || tb.num_CBs < 32 || tb.max_REs == 0 ||
-        dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 || tb.G != 32 * tb.max_REs ||
+    const bool four_layers = tb.Qm == 8 && tb.Nl == 4 && tb.num_CBs >= 32 && tb.F % 4 == 0;
+    const bool three_layers = tb.Qm == 6 && tb.Nl == 3 && tb.num_CBs > 1;
+    if ((!four_layers && !three_layers) || tb.rv != 0 || tb.max_REs == 0 ||
+        dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 || tb.G != tb.Qm * tb.Nl * tb.max_REs ||
         tb.max_REs != dmrs.num_data_symbols * dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB ||
-        tb.K < CUPHY_LDPC_NUM_PUNCTURED_NODES * tb.Zc + tb.F || tb.Ncb < tb.F || tb.F % 4 != 0)
+        tb.K < CUPHY_LDPC_NUM_PUNCTURED_NODES * tb.Zc + tb.F || tb.Ncb < tb.F)
         return 0;
 
-    const unsigned max_re_per_cb = (tb.max_REs + tb.num_CBs - 1) / tb.num_CBs;
-    return max_re_per_cb <= PDSCH_FUSED_ENCODE_THREADS && 32 * max_re_per_cb <= tb.Ncb - tb.F
-               ? max_re_per_cb : 0;
+    const unsigned res = (tb.max_REs + tb.num_CBs - 1) / tb.num_CBs;
+    const unsigned work = four_layers ? res : tb.Nl * res;
+    const unsigned limit = four_layers ? PDSCH_FUSED_ENCODE_THREADS : 2 * PDSCH_QAM64_THREADS;
+    return work <= limit && tb.Qm * tb.Nl * res <= tb.Ncb - tb.F ? work : 0;
 }
 
 bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
-                           const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
-                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles, unsigned four_layer_res);
+                           const cuphyLDPCEncodeLaunchConfig& enc, const PdschPerTbParams& tb,
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles, unsigned work_per_cb);
 #endif
 
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
@@ -3345,17 +3349,15 @@ bool PdschTx::prepareFusedEncode(bool multiple_cbs)
                              expected_bytes <= PDSCH_FOLDED_TB_THREADS * sizeof(uint32_t);
     const unsigned qpsk_tiles = !graph_mode && !multiple_cbs && scrambling && layer_mapping
                                     ? singleCbQpskTiles(tb, h_dmrs_params[0]) : 0;
-    const unsigned four_layer_res = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
-                                        ? fourLayerQam256TileSize(tb, h_dmrs_params[0]) : 0;
+    const unsigned work_per_cb = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
+                                        ? pdschQamWorkPerCb(tb, h_dmrs_params[0]) : 0;
     if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc,
-                               crc, m_ldpc_encode_launch_cfg[0], tb.Zc, *m_dmrs_launch_cfg, fold_tb_crc, qpsk_tiles, four_layer_res))
+                               crc, m_ldpc_encode_launch_cfg[0], tb, *m_dmrs_launch_cfg, fold_tb_crc, qpsk_tiles, work_per_cb))
         return false;
-    m_fused_stream_maps_data = qpsk_tiles != 0 || four_layer_res != 0;
+    m_fused_stream_maps_data = qpsk_tiles != 0 || work_per_cb != 0;
 
     m_raw_tb_crc = {};
-    if (four_layer_res)
-        m_fused_crc_ldpc.gridDimX += pdschTbCrcBlocks(tb.tbSize, m_fused_crc_ldpc.blockDimX) - 1;
-    else if (multiple_cbs && !fold_tb_crc)
+    if (multiple_cbs && !fold_tb_crc && !work_per_cb)
     {
         m_raw_tb_crc = crc.m_kernelNodeParams[0];
         m_raw_tb_crc_arg = &m_raw_crc;

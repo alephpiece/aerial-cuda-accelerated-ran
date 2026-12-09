@@ -22,7 +22,7 @@
 #include <cooperative_groups.h>
 #if defined(__HIP_PLATFORM_AMD__)
 #include "../crc/pdsch_crc_device.cuh"
-#include "../dl_rate_matching/pdsch_qam256.cuh"
+#include "../dl_rate_matching/pdsch_qam.cuh"
 #include "../pdsch_dmrs/pdsch_dmrs_tile.cuh"
 #endif
 
@@ -538,16 +538,90 @@ __global__ void pdsch_single_cb_qpsk_kernel(const __grid_constant__ crcEncodeDes
         make_complex<__half2>::create((bits & 1) ? -scale : scale, (bits & 2) ? -scale : scale);
 }
 
+struct PdschCodeBlockREs
+{
+    unsigned first;
+    unsigned count;
+};
+
+__device__ __forceinline__ PdschCodeBlockREs pdschCodeBlockREs(const PdschPerTbParams& tb, unsigned cb)
+{
+    const unsigned quotient = tb.max_REs / tb.num_CBs;
+    const unsigned split = tb.num_CBs - tb.max_REs % tb.num_CBs;
+    const unsigned count = quotient + (cb >= split);
+    const unsigned first = cb * count - (cb >= split ? split : 0);
+    return {first, count};
+}
+
+// RV0, one lane per 64-QAM symbol. A code block contributes an integral number
+// of three-layer resource elements; the six interleaver columns are in LDS.
+template<unsigned Z>
+__device__ void mapThreeLayerQam64(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs,
+                                  const uint32_t* encoded, unsigned cb)
+{
+    const auto range = pdschCodeBlockREs(tb, cb);
+    const unsigned symbols = 3 * range.count;
+    const unsigned filler_start = tb.K - CUPHY_LDPC_NUM_PUNCTURED_NODES * Z - tb.F;
+    const unsigned tones = dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB;
+    const unsigned pitch = dmrs.num_BWP_PRBs * CUPHY_N_TONES_PER_PRB;
+    auto* output = reinterpret_cast<__half2*>(dmrs.cell_output_tensor_addr);
+    // A six-bit label can straddle a word boundary. Cache each aligned word the
+    // CB needs when the scrambling seed is nonzero.
+    constexpr unsigned max_gold_words = (2 * PDSCH_QAM64_THREADS * 6) / 32 + 1;
+    __shared__ uint32_t gold_cache[max_gold_words];
+    const unsigned first_word = 18 * range.first / 32;
+    if (tb.cinit != 0)
+    {
+        const unsigned end_word = (18 * range.first + 6 * symbols + 31) / 32;
+        for (unsigned word = first_word + threadIdx.x; word < end_word; word += blockDim.x)
+            gold_cache[word - first_word] = descrambling::gold32(tb.cinit, word * 32);
+    }
+    // Publish both the encoded LDS words and the aligned scrambling words.
+    __syncthreads();
+    // Only the winning CRC CTA encodes the last CB, including all its symbols.
+    const unsigned tiles = cb + 1 == tb.num_CBs ? 1 : gridDim.z;
+    for (unsigned symbol = blockIdx.z * blockDim.x + threadIdx.x; symbol < symbols; symbol += blockDim.x * tiles)
+    {
+        unsigned label = 0;
+#pragma unroll
+        for (unsigned column = 0; column < 6; ++column)
+        {
+            unsigned bit = column * symbols + symbol;
+            bit += bit >= filler_start ? tb.F : 0;
+            label |= ((encoded[bit / 32] >> (bit % 32)) & 1u) << column;
+        }
+        const unsigned index = 3 * range.first + symbol;
+        const unsigned offset = 6 * index;
+        // gold32 starts at the containing word even when its bit offset is unaligned.
+        const auto gold_word = [&](unsigned word) {
+            return tb.cinit == 0 ? GOLD_1_SEQ_LUT[word] : gold_cache[word - first_word];
+        };
+        const unsigned shift = offset % 32;
+        unsigned gold = gold_word(offset / 32) >> shift;
+        if (shift > 32 - 6)
+            gold |= gold_word(offset / 32 + 1) << (32 - shift);
+
+        label = (label ^ gold) & 63u;
+        const unsigned re = index / 3;
+        const unsigned sym = (dmrs.data_sym_loc >> (4 * (re / tones))) & 15;
+        const unsigned layer = calculate_layer_id(dmrs.port_ids[index % 3], dmrs.n_scid, dmrs.nlAbove16);
+        const unsigned dst = (sym + layer * OFDM_SYMBOLS_PER_SLOT) * pitch +
+                             dmrs.start_Rb * CUPHY_N_TONES_PER_PRB + re % tones;
+        output[dst] = make_complex<__half2>::create(
+            pdsch_qam::rev_qam_64[pdsch_qam::map_index_6bits(label)] * dmrs.beta_qam,
+            pdsch_qam::rev_qam_64[pdsch_qam::map_index_6bits(label >> 1)] * dmrs.beta_qam);
+    }
+}
+
 // Each thread maps one resource element on four layers. The interleaver takes
 // four adjacent bits from each column, and scrambling uses one word per RE.
 template<unsigned Z>
 __device__ void mapFourLayerQam256(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs,
                                    const uint32_t* encoded, unsigned cb)
 {
-    const unsigned quotient = tb.max_REs / tb.num_CBs;
-    const unsigned split = tb.num_CBs - tb.max_REs % tb.num_CBs;
-    const unsigned count = quotient + (cb >= split);
-    const unsigned first = cb * count - (cb >= split ? split : 0);
+    const auto range = pdschCodeBlockREs(tb, cb);
+    const unsigned count = range.count;
+    const unsigned first = range.first;
     const unsigned fillerStart = tb.K - CUPHY_LDPC_NUM_PUNCTURED_NODES * Z - tb.F;
     const unsigned tones = dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB;
     const unsigned pitch = dmrs.num_BWP_PRBs * CUPHY_N_TONES_PER_PRB;
@@ -610,7 +684,7 @@ __device__ bool reducePdschTbCrc(const crcEncodeDescr_t& desc, unsigned bytes, u
     return last;
 }
 
-template<uint32_t Z, bool FoldTbCrc, bool MapFourLayers = false>
+template<uint32_t Z, bool FoldTbCrc, unsigned MappedLayers = 0>
 __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t crc_desc,
                                       const __grid_constant__ ldpcEncodeDescr_t ldpc_desc,
                                       const pdschDmrsDescr_t* dmrs_desc)
@@ -618,13 +692,13 @@ __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t c
     const auto code_blocks = crc_desc.d_tbPrmsArray[0].num_CBs;
     extern __shared__ uint32_t sbuf[];
     unsigned cb = blockIdx.x;
-    if constexpr (MapFourLayers)
+    if constexpr (MappedLayers != 0)
     {
         const unsigned bytes = crc_desc.d_tbPrmsArray[0].tbSize;
         const unsigned blocks = pdschTbCrcBlocks(bytes, blockDim.x);
         if (blockIdx.x < blocks)
         {
-            if (!reducePdschTbCrc(crc_desc, bytes, blocks, sbuf))
+            if ((MappedLayers == 3 && blockIdx.z != 0) || !reducePdschTbCrc(crc_desc, bytes, blocks, sbuf))
                 return;
             cb = code_blocks - 1;
         }
@@ -633,7 +707,8 @@ __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t c
             cb = blockIdx.x - blocks;
             if (cb >= code_blocks - 1)
             {
-                pdsch_device::pdschDmrsTile<false, __half2>(dmrs_desc, 0, cb - (code_blocks - 1));
+                if (MappedLayers != 3 || blockIdx.z == 0)
+                    pdsch_device::pdschDmrsTile<false, __half2>(dmrs_desc, 0, cb - (code_blocks - 1));
                 return;
             }
         }
@@ -664,14 +739,19 @@ __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t c
             __syncthreads();
         }
     }
-    crc::buildPdschCodeBlock<true>(crc_desc, sbuf, cb);
+    crc::buildPdschCodeBlock<true, MappedLayers == 3>(crc_desc, sbuf, cb);
     __syncthreads();
-    encodePdschCodeBlock<uint32_t, Z, true, true>(ldpc_desc, sbuf, cb);
-    if constexpr (MapFourLayers)
+    encodePdschCodeBlock<uint32_t, Z, true, true, MappedLayers == 3>(ldpc_desc, sbuf, cb);
+    if constexpr (MappedLayers != 0)
     {
-        __syncthreads();
-        mapFourLayerQam256<Z>(crc_desc.d_tbPrmsArray[0], dmrs_desc->dmrs_params[0],
-                              sbuf + CUPHY_LDPC_NUM_PUNCTURED_NODES * (Z / 32), cb);
+        const auto* encoded = sbuf + CUPHY_LDPC_NUM_PUNCTURED_NODES * (Z / 32);
+        if constexpr (MappedLayers == 3)
+            mapThreeLayerQam64<Z>(crc_desc.d_tbPrmsArray[0], dmrs_desc->dmrs_params[0], encoded, cb);
+        else
+        {
+            __syncthreads();
+            mapFourLayerQam256<Z>(crc_desc.d_tbPrmsArray[0], dmrs_desc->dmrs_params[0], encoded, cb);
+        }
     }
 }
 #endif
@@ -706,12 +786,14 @@ int get_encode_cta_size(int Z, int num_rows)
 
 #if defined(__HIP_PLATFORM_AMD__)
 template<unsigned Z>
-static void* fusedPdschKernel(bool fold_tb_crc, unsigned qpsk_tiles, bool map_four_layers)
+static void* fusedPdschKernel(bool fold_tb_crc, unsigned qpsk_tiles, unsigned mapped_layers)
 {
     if (qpsk_tiles)
         return reinterpret_cast<void*>(ldpc::pdsch_single_cb_qpsk_kernel<Z>);
-    if (map_four_layers)
-        return reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false, true>);
+    if (mapped_layers == 3)
+        return reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false, 3>);
+    if (mapped_layers == 4)
+        return reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false, 4>);
     return fold_tb_crc ? reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, true>)
                        : reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false>);
 }
@@ -719,8 +801,8 @@ static void* fusedPdschKernel(bool fold_tb_crc, unsigned qpsk_tiles, bool map_fo
 bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
-                           const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
-                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles, unsigned four_layer_res)
+                           const cuphyLDPCEncodeLaunchConfig& enc, const PdschPerTbParams& tb,
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles, unsigned work_per_cb)
 {
     const auto& cb = crc.m_kernelNodeParams[1];
     const auto& ld = enc.m_kernelNodeParams;
@@ -731,11 +813,12 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     cudaFunction_t kernel{};
     cudaError_t status;
     MemtraceDisableScope md;
+    const unsigned mapped_layers = work_per_cb ? tb.Nl : 0;
 #define PDSCH_FUSED_Z(Z) \
     case Z: \
-        status = cudaGetFuncBySymbol(&kernel, fusedPdschKernel<Z>(fold_tb_crc, qpsk_tiles, four_layer_res != 0)); \
+        status = cudaGetFuncBySymbol(&kernel, fusedPdschKernel<Z>(fold_tb_crc, qpsk_tiles, mapped_layers)); \
         break;
-    switch (z)
+    switch (tb.Zc)
     {
         PDSCH_FUSED_Z(256)
         PDSCH_FUSED_Z(320)
@@ -750,9 +833,11 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     static_assert(PDSCH_FUSED_ENCODE_THREADS >= pdsch_device::DMRS_TILE_THREADS);
     constexpr unsigned wave = 64;
     const unsigned encode_threads = fold_tb_crc ? PDSCH_FOLDED_TB_THREADS : PDSCH_FUSED_ENCODE_THREADS;
-    const unsigned threads = four_layer_res
-                                 ? ((std::max<unsigned>(four_layer_res, pdsch_device::DMRS_TILE_THREADS) + wave - 1) / wave) * wave
-                                 : encode_threads;
+    unsigned threads = encode_threads;
+    if (mapped_layers == 3)
+        threads = PDSCH_QAM64_THREADS;
+    else if (mapped_layers == 4)
+        threads = ((std::max<unsigned>(work_per_cb, pdsch_device::DMRS_TILE_THREADS) + wave - 1) / wave) * wave;
     args[0] = &raw_crc;
     args[1] = ld.kernelParams[0];
     args[2] = dmrs_node.kernelParams[0];
@@ -762,6 +847,10 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
         node.gridDimZ = qpsk_tiles + dmrs_node.gridDimX;
     else
         node.gridDimX += dmrs_node.gridDimX;
+    if (mapped_layers == 3)
+        node.gridDimZ = (work_per_cb + threads - 1) / threads;
+    if (work_per_cb)
+        node.gridDimX += pdschTbCrcBlocks(tb.tbSize, threads) - 1;
     node.blockDimX = threads;
     node.sharedMemBytes = std::max(crc::pdschCodeBlockCrcSharedBytes(threads), ld.sharedMemBytes);
     node.kernelParams = args;
