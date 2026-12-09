@@ -4642,19 +4642,6 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
         return status;
     }
 
-#if defined(__HIP_PLATFORM_AMD__)
-    // Prepare private memory on the actual processing stream while Setup-P2
-    // runs. Its first-use cost belongs to this slot, including on stream changes.
-    if (m_subSlotProcessingFrontLoadedDmrsEnabled && !m_earlyHarqModeEnabled &&
-        !(pDynPrm->procModeBmsk & PUSCH_PROC_MODE_FULL_SLOT_GRAPHS) &&
-        (!m_preparedStream || *m_preparedStream != phase1Stream))
-    {
-        CUDA_CHECK_EXCEPTION(cuphyHipPreparePuschStream(phase1Stream));
-        m_preparedStream = phase1Stream;
-    }
-#endif
-    setupCmnPhase2(pDynPrm);
-
     const bool graphModeRequested = (pDynPrm->procModeBmsk & PUSCH_PROC_MODE_FULL_SLOT_GRAPHS) ? true : false;
 #if defined(__HIP_PLATFORM_AMD__)
     // DTK 25.10 native graphs add about 0.35 ms of device scheduling to
@@ -4671,10 +4658,21 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
                      "set CUPHY_HIP_NATIVE_GRAPH=1 to force native HIP Graph.\n");
         m_hipGraphFallbackNotified = true;
     }
+
+    // Prepare private memory on the actual processing stream while Setup-P2
+    // runs. Its first-use cost belongs to this slot, including on stream changes.
+    if (m_subSlotProcessingFrontLoadedDmrsEnabled && !m_earlyHarqModeEnabled &&
+        !m_cudaGraphModeEnabled &&
+        (!m_preparedStream || *m_preparedStream != phase1Stream))
+    {
+        CUDA_CHECK_EXCEPTION(cuphyHipPreparePuschStream(phase1Stream));
+        m_preparedStream = phase1Stream;
+    }
 #else
     m_cudaGraphModeEnabled = graphModeRequested;
 #endif
 
+    setupCmnPhase2(pDynPrm);
     cuphyStatus_t status = setupComponents(enableCpuToGpuDescrAsyncCpy, pDynPrm);
     if(CUPHY_STATUS_SUCCESS != status)
     {
@@ -5913,14 +5911,18 @@ void PuschRx::fullSlotKernelLaunch()
 
 #if defined(__HIP_PLATFORM_AMD__)
     if (m_shortHarq.output)
+    {
         channel_eq::launchShortPuschHarq(m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[0].kernelNodeParamsDriver,
                                          m_shortHarq, phase1Stream);
+    }
     else
 #endif
-    for(uint32_t hetCfgIdx = 0; hetCfgIdx < m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs; ++hetCfgIdx)
     {
-        const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[hetCfgIdx].kernelNodeParamsDriver;
+        for(uint32_t hetCfgIdx = 0; hetCfgIdx < m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs; ++hetCfgIdx)
+        {
+            const CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs[hetCfgIdx].kernelNodeParamsDriver;
             CU_CHECK_EXCEPTION(launch_kernel(kernelNodeParamsDriver, phase1Stream));
+        }
     }
 
     if(m_chEstSettings.enableDftSOfdm==1)
