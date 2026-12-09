@@ -749,9 +749,10 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
 
     static_assert(PDSCH_FUSED_ENCODE_THREADS >= pdsch_device::DMRS_TILE_THREADS);
     constexpr unsigned wave = 64;
+    const unsigned encode_threads = fold_tb_crc ? PDSCH_FOLDED_TB_THREADS : PDSCH_FUSED_ENCODE_THREADS;
     const unsigned threads = four_layer_res
                                  ? ((std::max<unsigned>(four_layer_res, pdsch_device::DMRS_TILE_THREADS) + wave - 1) / wave) * wave
-                                 : PDSCH_FUSED_ENCODE_THREADS;
+                                 : encode_threads;
     args[0] = &raw_crc;
     args[1] = ld.kernelParams[0];
     args[2] = dmrs_node.kernelParams[0];

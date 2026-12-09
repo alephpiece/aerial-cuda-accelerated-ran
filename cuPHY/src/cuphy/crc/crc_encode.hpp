@@ -31,6 +31,7 @@ typedef struct crcEncodeDescr crcEncodeDescr_t;
 
 #if defined(__HIP_PLATFORM_AMD__)
 constexpr unsigned PDSCH_FUSED_ENCODE_THREADS = 512;
+constexpr unsigned PDSCH_FOLDED_TB_THREADS = 1024;
 
 // The high byte of the 24-bit TB CRC tracks completed reduction blocks.
 __host__ __device__ inline unsigned pdschTbCrcBlocks(unsigned bytes, unsigned threads)

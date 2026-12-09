@@ -3340,9 +3340,9 @@ bool PdschTx::prepareFusedEncode(bool multiple_cbs)
     m_raw_crc = *static_cast<const crcEncodeDescr_t*>(crc.m_desc);
     m_raw_crc.d_inputTransportBlocks = reinterpret_cast<const uint32_t*>(
         d_prepare_crc_input_buffer.get() + tb.tbStartOffset);
-    // Budget at most two 32-bit input words per thread in the last CB CTA.
+    // The final CB can reduce one 32-bit TB word per thread.
     const bool fold_tb_crc = !graph_mode && multiple_cbs &&
-                             expected_bytes <= 2 * PDSCH_FUSED_ENCODE_THREADS * sizeof(uint32_t);
+                             expected_bytes <= PDSCH_FOLDED_TB_THREADS * sizeof(uint32_t);
     const unsigned qpsk_tiles = !graph_mode && !multiple_cbs && scrambling && layer_mapping
                                     ? singleCbQpskTiles(tb, h_dmrs_params[0]) : 0;
     const unsigned four_layer_res = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
