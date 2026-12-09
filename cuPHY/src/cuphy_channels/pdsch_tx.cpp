@@ -61,11 +61,24 @@ static unsigned singleCbQpskTiles(const PdschPerTbParams& tb, const PdschDmrsPar
     return (tb.max_REs + threads - 1) / threads;
 }
 
+static unsigned fourLayerQam256TileSize(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
+{
+    if (tb.Qm != 8 || tb.Nl != 4 || tb.rv != 0 || tb.num_CBs < 32 || tb.max_REs == 0 ||
+        dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 || tb.G != 32 * tb.max_REs ||
+        tb.max_REs != dmrs.num_data_symbols * dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB ||
+        tb.K < CUPHY_LDPC_NUM_PUNCTURED_NODES * tb.Zc + tb.F || tb.Ncb < tb.F || tb.F % 4 != 0)
+        return 0;
+
+    const unsigned max_re_per_cb = (tb.max_REs + tb.num_CBs - 1) / tb.num_CBs;
+    return max_re_per_cb <= PDSCH_FUSED_ENCODE_THREADS && 32 * max_re_per_cb <= tb.Ncb - tb.F
+               ? max_re_per_cb : 0;
+}
+
 bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
                            const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
-                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles);
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles, unsigned four_layer_res);
 #endif
 
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
@@ -3059,7 +3072,7 @@ cuphyStatus_t PdschTx::RunMultipleCells(const cudaStream_t& cuda_strm, bool ref_
         if (m_raw_tb_crc.func)
             CU_CHECK_EXCEPTION(launch_kernel(m_raw_tb_crc, cuda_strm));
         CU_CHECK_EXCEPTION(launch_kernel(m_fused_crc_ldpc, cuda_strm));
-        if (!m_fused_stream_qpsk)
+        if (!m_fused_stream_maps_data)
             runRateMatchingMultipleCells(cuda_strm, ref_check);
         else if (ref_check)
             failed_ref_checks += (refCheckModulationMultipleCells(cuda_strm) != 0);
@@ -3332,10 +3345,12 @@ bool PdschTx::prepareFusedEncode(bool multiple_cbs)
                              expected_bytes <= 2 * PDSCH_FUSED_ENCODE_THREADS * sizeof(uint32_t);
     const unsigned qpsk_tiles = !graph_mode && !multiple_cbs && scrambling && layer_mapping
                                     ? singleCbQpskTiles(tb, h_dmrs_params[0]) : 0;
+    const unsigned four_layer_res = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
+                                        ? fourLayerQam256TileSize(tb, h_dmrs_params[0]) : 0;
     if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc,
-                               crc, m_ldpc_encode_launch_cfg[0], tb.Zc, *m_dmrs_launch_cfg, fold_tb_crc, qpsk_tiles))
+                               crc, m_ldpc_encode_launch_cfg[0], tb.Zc, *m_dmrs_launch_cfg, fold_tb_crc, qpsk_tiles, four_layer_res))
         return false;
-    m_fused_stream_qpsk = qpsk_tiles != 0;
+    m_fused_stream_maps_data = qpsk_tiles != 0 || four_layer_res != 0;
 
     m_raw_tb_crc = {};
     if (multiple_cbs && !fold_tb_crc)

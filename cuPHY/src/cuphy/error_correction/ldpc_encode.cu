@@ -22,6 +22,7 @@
 #include <cooperative_groups.h>
 #if defined(__HIP_PLATFORM_AMD__)
 #include "../crc/pdsch_crc_device.cuh"
+#include "../dl_rate_matching/pdsch_qam256.cuh"
 #include "../pdsch_dmrs/pdsch_dmrs_tile.cuh"
 #endif
 
@@ -537,7 +538,53 @@ __global__ void pdsch_single_cb_qpsk_kernel(const __grid_constant__ crcEncodeDes
         make_complex<__half2>::create((bits & 1) ? -scale : scale, (bits & 2) ? -scale : scale);
 }
 
-template<uint32_t Z, bool FoldTbCrc>
+// Each thread maps one resource element on four layers. The interleaver takes
+// four adjacent bits from each column, and scrambling uses one word per RE.
+template<unsigned Z>
+__device__ void mapFourLayerQam256(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs,
+                                   const uint32_t* encoded)
+{
+    const unsigned cb = blockIdx.x;
+    const unsigned quotient = tb.max_REs / tb.num_CBs;
+    const unsigned split = tb.num_CBs - tb.max_REs % tb.num_CBs;
+    const unsigned count = quotient + (cb >= split);
+    const unsigned first = cb * count - (cb >= split ? split : 0);
+    const unsigned fillerStart = tb.K - CUPHY_LDPC_NUM_PUNCTURED_NODES * Z - tb.F;
+    const unsigned tones = dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB;
+    const unsigned pitch = dmrs.num_BWP_PRBs * CUPHY_N_TONES_PER_PRB;
+    auto* output = reinterpret_cast<__half2*>(dmrs.cell_output_tensor_addr);
+    for (unsigned re = threadIdx.x; re < count; re += blockDim.x)
+    {
+        unsigned groups[8];
+#pragma unroll
+        for (unsigned column = 0; column < 8; ++column)
+        {
+            unsigned bit = (column * count + re) * 4;
+            if (bit >= fillerStart)
+                bit += tb.F;
+            groups[column] = encoded[bit >> 5] >> (bit & 31);
+        }
+        const unsigned spatial = first + re;
+        const unsigned gold = tb.cinit == 0 ? GOLD_1_SEQ_LUT[spatial] : descrambling::gold32(tb.cinit, spatial * 32);
+        const unsigned symbol = (dmrs.data_sym_loc >> (4 * (spatial / tones))) & 15;
+        const unsigned destination = symbol * pitch + dmrs.start_Rb * CUPHY_N_TONES_PER_PRB + spatial % tones;
+#pragma unroll
+        for (unsigned layer = 0; layer < 4; ++layer)
+        {
+            unsigned bits = 0;
+#pragma unroll
+            for (unsigned column = 0; column < 8; ++column)
+                bits |= ((groups[column] >> layer) & 1u) << column;
+            bits ^= (gold >> (8 * layer)) & 255u;
+            const unsigned physical = calculate_layer_id(dmrs.port_ids[layer], dmrs.n_scid, dmrs.nlAbove16);
+            output[destination + physical * OFDM_SYMBOLS_PER_SLOT * pitch] = make_complex<__half2>::create(
+                pdsch_qam::rev_qam_256[pdsch_qam::map_index_8bits(bits)] * dmrs.beta_qam,
+                pdsch_qam::rev_qam_256[pdsch_qam::map_index_8bits(bits >> 1)] * dmrs.beta_qam);
+        }
+    }
+}
+
+template<uint32_t Z, bool FoldTbCrc, bool MapFourLayers = false>
 __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t crc_desc,
                                       const __grid_constant__ ldpcEncodeDescr_t ldpc_desc,
                                       const pdschDmrsDescr_t* dmrs_desc)
@@ -573,6 +620,12 @@ __global__ void pdsch_crc_ldpc_kernel(const __grid_constant__ crcEncodeDescr_t c
     crc::buildPdschCodeBlock<true>(crc_desc, sbuf);
     __syncthreads();
     encodePdschCodeBlock<uint32_t, Z, true, true>(ldpc_desc, sbuf);
+    if constexpr (MapFourLayers)
+    {
+        __syncthreads();
+        mapFourLayerQam256<Z>(crc_desc.d_tbPrmsArray[0], dmrs_desc->dmrs_params[0],
+                              sbuf + CUPHY_LDPC_NUM_PUNCTURED_NODES * (Z / 32));
+    }
 }
 #endif
 
@@ -606,10 +659,12 @@ int get_encode_cta_size(int Z, int num_rows)
 
 #if defined(__HIP_PLATFORM_AMD__)
 template<unsigned Z>
-static void* fusedPdschKernel(bool fold_tb_crc, unsigned qpsk_tiles)
+static void* fusedPdschKernel(bool fold_tb_crc, unsigned qpsk_tiles, bool map_four_layers)
 {
     if (qpsk_tiles)
         return reinterpret_cast<void*>(ldpc::pdsch_single_cb_qpsk_kernel<Z>);
+    if (map_four_layers)
+        return reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false, true>);
     return fold_tb_crc ? reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, true>)
                        : reinterpret_cast<void*>(ldpc::pdsch_crc_ldpc_kernel<Z, false>);
 }
@@ -618,7 +673,7 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
                            const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
-                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles)
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles, unsigned four_layer_res)
 {
     const auto& cb = crc.m_kernelNodeParams[1];
     const auto& ld = enc.m_kernelNodeParams;
@@ -631,7 +686,7 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     MemtraceDisableScope md;
 #define PDSCH_FUSED_Z(Z) \
     case Z: \
-        status = cudaGetFuncBySymbol(&kernel, fusedPdschKernel<Z>(fold_tb_crc, qpsk_tiles)); \
+        status = cudaGetFuncBySymbol(&kernel, fusedPdschKernel<Z>(fold_tb_crc, qpsk_tiles, four_layer_res != 0)); \
         break;
     switch (z)
     {
@@ -645,8 +700,11 @@ bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
     if (status != cudaSuccess)
         return false;
 
-    constexpr unsigned threads = PDSCH_FUSED_ENCODE_THREADS;
-    static_assert(threads >= pdsch_device::DMRS_TILE_THREADS);
+    static_assert(PDSCH_FUSED_ENCODE_THREADS >= pdsch_device::DMRS_TILE_THREADS);
+    constexpr unsigned wave = 64;
+    const unsigned threads = four_layer_res
+                                 ? ((std::max<unsigned>(four_layer_res, pdsch_device::DMRS_TILE_THREADS) + wave - 1) / wave) * wave
+                                 : PDSCH_FUSED_ENCODE_THREADS;
     args[0] = &raw_crc;
     args[1] = ld.kernelParams[0];
     args[2] = dmrs_node.kernelParams[0];
