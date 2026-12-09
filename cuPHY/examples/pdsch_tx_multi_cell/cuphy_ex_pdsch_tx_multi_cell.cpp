@@ -264,9 +264,6 @@ int main(int argc, char* argv[])
 
     const int num_pdsch_objects = group_cells ? 1 : num_cells;
 
-    cudaEvent_t              start_streams_event;
-    std::vector<cudaEvent_t> stop_streams_events(num_cells);
-
     std::string                         first_filename = testCfg.slots()[0].at(channelName)[0];
     std::unique_ptr<hdf5hpp::hdf5_file> tmp_first_file = std::make_unique<hdf5hpp::hdf5_file>(hdf5hpp::hdf5_file(hdf5hpp::hdf5_file::open(first_filename.c_str())));
 
@@ -666,9 +663,6 @@ int main(int argc, char* argv[])
 #endif
     }
 
-    // gpu_ms_delay(10, 0, streams[0].handle()); // 10ms delay kernel. Can update/comment out.
-    // CUDA_CHECK(cudaEventRecord(start_streams_event, streams[0].handle()));
-
     /* Time PDSCH pipeline(s) Run().
         NB: The following are not timed: Reading the HDF5 file, allocations, memory transfers.
         Also, the timing code does not include any reference checks as these will currently
@@ -700,11 +694,14 @@ int main(int argc, char* argv[])
         timeVec.resize(num_iterations, 0.0f);
     }
 
-    for(int i = 0; i < num_pdsch_objects; i++)
+    // Stream 0 signals the start; each other stream signals its own completion.
+    std::vector<cuphy::event> sync_events;
+    if (num_pdsch_objects > 1)
     {
-        CUDA_CHECK(cudaEventCreateWithFlags(&stop_streams_events[i], cudaEventDisableTiming));
+        sync_events.reserve(num_pdsch_objects);
+        for (int i = 0; i < num_pdsch_objects; ++i)
+            sync_events.emplace_back(cudaEventDisableTiming);
     }
-    CUDA_CHECK(cudaEventCreateWithFlags(&start_streams_event, cudaEventDisableTiming));
 
     float total_time_slot[num_slots];
     float total_time_single_cell_slot[num_slots][num_pdsch_objects];
@@ -765,13 +762,11 @@ int main(int argc, char* argv[])
         }
 
         gpu_us_delay(delayUs, 0, streams[0].handle());
-        if (num_pdsch_objects > 1)
-        {
-            CUDA_CHECK(cudaEventRecord(start_streams_event, streams[0].handle()));
-        }
 
         for(int iter = 0; iter < num_iterations; iter++)
         {
+            if (num_pdsch_objects > 1)
+                sync_events[0].record(streams[0]);
 
             auto& elapsedTimeUsSetup      = m_elapsedTimes[ELAPSED_CPU_SETUP][iter];
             auto& elapsedTimeUsRun        = m_elapsedTimes[ELAPSED_CPU_RUN][iter];
@@ -781,11 +776,9 @@ int main(int argc, char* argv[])
 
             for(int i = 0; i < num_pdsch_objects; i++)
             {
-                cudaStream_t strm_handle = streams[i].handle();
-
                 if(i != 0)
                 {
-                    CUDA_CHECK(cudaStreamWaitEvent(streams[i].handle(), start_streams_event, 0));
+                    streams[i].wait_event(sync_events[0].handle());
                 }
                 cuphy_timer_single_cell[i].record_begin(streams[i].handle());
 
@@ -822,8 +815,8 @@ int main(int argc, char* argv[])
                 /* Have streams[0].handle() stream wait for all other streams to complete their work before stopping the timer. */
                 if(i != 0)
                 {
-                    CUDA_CHECK(cudaEventRecord(stop_streams_events[i], strm_handle));
-                    CUDA_CHECK(cudaStreamWaitEvent(streams[0].handle(), stop_streams_events[i], 0));
+                    sync_events[i].record(streams[i]);
+                    streams[0].wait_event(sync_events[i].handle());
                 }
                 elapsedTimeUsSetup += nvlog_timespec_interval(&timePtStartSetup, &timePtStopSetup) * 1e-3;
                 elapsedTimeUsRun   += nvlog_timespec_interval(&timePtStartRun, &timePtStopRun) * 1e-3;
@@ -839,11 +832,7 @@ int main(int argc, char* argv[])
                 total_time_single_cell[i] += cuphy_timer_single_cell[i].elapsed_time_ms();
             }
 
-            gpu_us_delay(delayUs, 0, streams[0].handle()); // 10ms delay kernel. Can update/comment out.
-            if (num_pdsch_objects > 1)
-            {
-                CUDA_CHECK(cudaEventRecord(start_streams_event, streams[0].handle()));
-            }
+            gpu_us_delay(delayUs, 0, streams[0].handle());
         }
         total_time_slot[idxSlot] = total_time / num_iterations;
 

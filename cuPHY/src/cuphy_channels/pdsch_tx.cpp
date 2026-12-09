@@ -49,40 +49,36 @@
 using namespace cuphy;
 
 #if defined(__HIP_PLATFORM_AMD__)
-static unsigned singleCbQpskTiles(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
+// Largest per-CB allocation eligible for direct mapping; zero selects the RM kernel.
+static unsigned directMapREsPerCb(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
 {
-    constexpr unsigned threads = PDSCH_FUSED_ENCODE_THREADS;
-    constexpr unsigned max_tiles = 8; // Limit duplicated CRC and LDPC work.
-    if (tb.Qm != 2 || tb.Nl != 1 || tb.rv != 0 || dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 ||
-        tb.max_REs == 0 || tb.max_REs > max_tiles * threads || tb.G != 2 * tb.max_REs ||
-        tb.max_REs != dmrs.num_data_symbols * dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB ||
-        tb.K < CUPHY_LDPC_NUM_PUNCTURED_NODES * tb.Zc + tb.F || tb.Ncb < tb.F || tb.G > tb.Ncb - tb.F)
-        return 0;
-    return (tb.max_REs + threads - 1) / threads;
-}
-
-// Four-layer lanes map whole resource elements; three-layer lanes map individual symbols.
-static unsigned pdschQamWorkPerCb(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
-{
-    const bool four_layers = tb.Qm == 8 && tb.Nl == 4 && tb.num_CBs >= 32 && tb.F % 4 == 0;
-    const bool three_layers = tb.Qm == 6 && tb.Nl == 3 && tb.num_CBs > 1;
-    if ((!four_layers && !three_layers) || tb.rv != 0 || tb.max_REs == 0 ||
-        dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 || tb.G != tb.Qm * tb.Nl * tb.max_REs ||
+    const bool qpsk = tb.Qm == 2 && tb.Nl == 1 && tb.num_CBs == 1;
+    const bool qam64 = tb.Qm == 6 && tb.Nl == 3 && tb.num_CBs > 1;
+    const bool qam256 = tb.Qm == 8 && tb.Nl == 4 && tb.num_CBs >= 32 && tb.F % 4 == 0;
+    const unsigned bits_per_re = tb.Qm * tb.Nl;
+    if ((!qpsk && !qam64 && !qam256) || tb.rv != 0 || tb.max_REs == 0 ||
+        dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 || tb.G != bits_per_re * tb.max_REs ||
         tb.max_REs != dmrs.num_data_symbols * dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB ||
         tb.K < CUPHY_LDPC_NUM_PUNCTURED_NODES * tb.Zc + tb.F || tb.Ncb < tb.F)
         return 0;
 
     const unsigned res = (tb.max_REs + tb.num_CBs - 1) / tb.num_CBs;
-    const unsigned work = four_layers ? res : tb.Nl * res;
-    const unsigned limit = four_layers ? PDSCH_FUSED_ENCODE_THREADS : 2 * PDSCH_QAM64_THREADS;
-    return work <= limit && tb.Qm * tb.Nl * res <= tb.Ncb - tb.F ? work : 0;
+    if (bits_per_re * res > tb.Ncb - tb.F)
+        return 0; // Direct mapping assumes RV0 without a circular-buffer wrap.
+
+    // Bound duplicated encoding to eight QPSK tiles or two three-layer symbol tiles.
+    if (qpsk)
+        return res <= 8 * PDSCH_FUSED_ENCODE_THREADS ? res : 0;
+    if (qam64)
+        return tb.Nl * res <= PDSCH_QAM64_MAX_SYMBOLS_PER_CB ? res : 0;
+    return res <= PDSCH_FUSED_ENCODE_THREADS ? res : 0; // One RE per four-layer lane.
 }
 
 bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
                            const cuphyLDPCEncodeLaunchConfig& enc, const PdschPerTbParams& tb,
-                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned qpsk_tiles, unsigned work_per_cb);
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned direct_res_per_cb);
 #endif
 
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
@@ -3004,15 +3000,13 @@ cuphyStatus_t PdschTx::prepareBuffersMultipleCells(cudaStream_t cuda_strm)
 {
     cuphyStatus_t status = CUPHY_STATUS_SUCCESS;
     ldpc_stream_elements = 0;
-    //PUSH_RANGE("prepareCRC", 1);
     status = prepareCRCMultipleCells(cuda_strm);
-    cuphyStatus_t status_step2 = prepareCRC_step2MultipleCells(cuda_strm);
-    //POP_RANGE
     if(status != CUPHY_STATUS_SUCCESS)
     {
         return status;
     }
-    if(status_step2 != CUPHY_STATUS_SUCCESS)
+    status = prepareCRC_step2MultipleCells(cuda_strm);
+    if(status != CUPHY_STATUS_SUCCESS)
     {
         return status;
     }
@@ -3347,17 +3341,15 @@ bool PdschTx::prepareFusedEncode(bool multiple_cbs)
     // The final CB can reduce one 32-bit TB word per thread.
     const bool fold_tb_crc = !graph_mode && multiple_cbs &&
                              expected_bytes <= PDSCH_FOLDED_TB_THREADS * sizeof(uint32_t);
-    const unsigned qpsk_tiles = !graph_mode && !multiple_cbs && scrambling && layer_mapping
-                                    ? singleCbQpskTiles(tb, h_dmrs_params[0]) : 0;
-    const unsigned work_per_cb = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
-                                        ? pdschQamWorkPerCb(tb, h_dmrs_params[0]) : 0;
-    if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc,
-                               crc, m_ldpc_encode_launch_cfg[0], tb, *m_dmrs_launch_cfg, fold_tb_crc, qpsk_tiles, work_per_cb))
+    const unsigned direct_res_per_cb = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
+                                           ? directMapREsPerCb(tb, h_dmrs_params[0]) : 0;
+    if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc, crc,
+                               m_ldpc_encode_launch_cfg[0], tb, *m_dmrs_launch_cfg, fold_tb_crc, direct_res_per_cb))
         return false;
-    m_fused_stream_maps_data = qpsk_tiles != 0 || work_per_cb != 0;
+    m_fused_stream_maps_data = direct_res_per_cb != 0;
 
     m_raw_tb_crc = {};
-    if (multiple_cbs && !fold_tb_crc && !work_per_cb)
+    if (multiple_cbs && !fold_tb_crc && !m_fused_stream_maps_data)
     {
         m_raw_tb_crc = crc.m_kernelNodeParams[0];
         m_raw_tb_crc_arg = &m_raw_crc;
