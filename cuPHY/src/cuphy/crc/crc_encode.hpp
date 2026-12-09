@@ -30,6 +30,19 @@ struct crcEncodeDescr
 typedef struct crcEncodeDescr crcEncodeDescr_t;
 
 #if defined(__HIP_PLATFORM_AMD__)
+constexpr unsigned PDSCH_FUSED_ENCODE_THREADS = 512;
+constexpr unsigned PDSCH_FOLDED_TB_THREADS = 1024;
+constexpr unsigned PDSCH_QAM64_THREADS = 1024;
+constexpr unsigned PDSCH_QAM64_MAX_SYMBOLS_PER_CB = 2 * PDSCH_QAM64_THREADS;
+
+// The high byte of the 24-bit TB CRC tracks completed reduction blocks.
+__host__ __device__ inline unsigned pdschTbCrcBlocks(unsigned bytes, unsigned threads)
+{
+    const unsigned words = (bytes + 6) / 4; // Includes the three reserved CRC bytes.
+    const unsigned blocks = (words + threads - 1) / threads;
+    return blocks < 128 ? blocks : 128;
+}
+
 bool setupPdschRawTbCrc(CUDA_KERNEL_NODE_PARAMS& node);
 #endif
 

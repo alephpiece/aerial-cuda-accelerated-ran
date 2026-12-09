@@ -23,6 +23,7 @@
 
 #include "dl_rate_matching.hpp"
 #include "dl_rate_matching.cuh"
+#include "pdsch_qam.cuh"
 #include "descrambling.cuh"
 #include "tensor_desc.hpp"
 
@@ -46,55 +47,11 @@ __device__ __constant__ float rev_qam_16_long[8] = {
     -0.94868329
 };
 
-/* Indexed as {bit 4, bit 2, bit 0}, thus the reverse in the name. */
-__device__ __constant__ float rev_qam_64[8] = {
-    0.462910049886276,
-    -0.462910049886276,
-    0.77151674981046,
-    -0.77151674981046,
-    0.154303349962092,
-    -0.154303349962092,
-    1.08012344973464,
-    -1.08012344973464
-};
+using pdsch_qam::rev_qam_64;
+using pdsch_qam::rev_qam_256;
+using pdsch_qam::map_index_8bits;
 
-__device__ __constant__ float rev_qam_256[16] = {
-    0.383482494,
-    -0.383482494,
-    0.843661488,
-    -0.843661488,
-    0.230089497,
-    -0.230089497,
-    0.997054486,
-    -0.997054486,
-    0.536875492,
-    -0.536875492,
-    0.69026849,
-    -0.69026849,
-    0.076696499,
-    -0.076696499,
-    1.150447483,
-    -1.150447483
-};
-
-__device__ __inline__ uint32_t map_index_8bits(uint32_t index) {
-#if 0
-    uint32_t masked_index = (index & 0x1) | ((index & 0x4) >> 1) |
-                   ((index & 0x10) >> 2)  | ((index & 0x40) >> 3);
-    return masked_index;
-#else
-    uint32_t masked_index = (index & 0x55U);
-    uint32_t tmp = (masked_index | (masked_index >> 1));
-    return (tmp & 0x3) | ((tmp & 0x30) >> 2);
-#endif
-}
-
-
-__device__ __inline__ uint32_t map_index_6bits(uint32_t index) {
-    uint32_t masked_index = (index & 0x1) | ((index & 0x4) >> 1) |
-                   ((index & 0x10) >> 2);
-    return masked_index;
-}
+using pdsch_qam::map_index_6bits;
 
 __device__ __inline__ __half2 mult_float2(float2 a, float2 b) {
     return make_complex<__half2>::create((__half)(a.x*b.x - a.y*b.y),(__half)( a.x*b.y + a.y*b.x));

@@ -49,11 +49,36 @@
 using namespace cuphy;
 
 #if defined(__HIP_PLATFORM_AMD__)
+// Largest per-CB allocation eligible for direct mapping; zero selects the RM kernel.
+static unsigned directMapREsPerCb(const PdschPerTbParams& tb, const PdschDmrsParams& dmrs)
+{
+    const bool qpsk = tb.Qm == 2 && tb.Nl == 1 && tb.num_CBs == 1;
+    const bool qam64 = tb.Qm == 6 && tb.Nl == 3 && tb.num_CBs > 1;
+    const bool qam256 = tb.Qm == 8 && tb.Nl == 4 && tb.num_CBs >= 32 && tb.F % 4 == 0;
+    const unsigned bits_per_re = tb.Qm * tb.Nl;
+    if ((!qpsk && !qam64 && !qam256) || tb.rv != 0 || tb.max_REs == 0 ||
+        dmrs.resourceAlloc != 1 || dmrs.dmrsCdmGrpsNoData1 || tb.G != bits_per_re * tb.max_REs ||
+        tb.max_REs != dmrs.num_data_symbols * dmrs.num_Rbs * CUPHY_N_TONES_PER_PRB ||
+        tb.K < CUPHY_LDPC_NUM_PUNCTURED_NODES * tb.Zc + tb.F || tb.Ncb < tb.F)
+        return 0;
+
+    const unsigned res = (tb.max_REs + tb.num_CBs - 1) / tb.num_CBs;
+    if (bits_per_re * res > tb.Ncb - tb.F)
+        return 0; // Direct mapping assumes RV0 without a circular-buffer wrap.
+
+    // Bound duplicated encoding to eight QPSK tiles or two three-layer symbol tiles.
+    if (qpsk)
+        return res <= 8 * PDSCH_FUSED_ENCODE_THREADS ? res : 0;
+    if (qam64)
+        return tb.Nl * res <= PDSCH_QAM64_MAX_SYMBOLS_PER_CB ? res : 0;
+    return res <= PDSCH_FUSED_ENCODE_THREADS ? res : 0; // One RE per four-layer lane.
+}
+
 bool setupPdschFusedEncode(CUDA_KERNEL_NODE_PARAMS& node, void** args,
                            crcEncodeDescr_t& raw_crc,
                            const cuphyCrcEncodeLaunchConfig& crc,
-                           const cuphyLDPCEncodeLaunchConfig& enc, unsigned z,
-                           const cuphyPdschDmrsLaunchConfig& dmrs);
+                           const cuphyLDPCEncodeLaunchConfig& enc, const PdschPerTbParams& tb,
+                           const cuphyPdschDmrsLaunchConfig& dmrs, bool fold_tb_crc, unsigned direct_res_per_cb);
 #endif
 
 void print_TB_config_params(PdschPerTbParams* kernel_params, PdschDmrsParams* dmrs_params, int TB_id, int num_TBs, bool layer_mapping, bool scrambling)
@@ -1402,6 +1427,8 @@ cuphyStatus_t PdschTx::expandParametersMultipleCells(cuphyPdschDynPrms_t* dyn_pa
     // Issue the bulk copy before updating graph node parameters.
 #if defined(__HIP_PLATFORM_AMD__)
     m_compact_exec = nullptr;
+    m_fused_stream_ready = !graph_mode && m_fused_stream_supported && isCompactSingleTbSlot() &&
+                           prepareFusedEncode(cell_max_CBs > 1);
 #endif
     if(graph_mode)
     {
@@ -2973,15 +3000,13 @@ cuphyStatus_t PdschTx::prepareBuffersMultipleCells(cudaStream_t cuda_strm)
 {
     cuphyStatus_t status = CUPHY_STATUS_SUCCESS;
     ldpc_stream_elements = 0;
-    //PUSH_RANGE("prepareCRC", 1);
     status = prepareCRCMultipleCells(cuda_strm);
-    cuphyStatus_t status_step2 = prepareCRC_step2MultipleCells(cuda_strm);
-    //POP_RANGE
     if(status != CUPHY_STATUS_SUCCESS)
     {
         return status;
     }
-    if(status_step2 != CUPHY_STATUS_SUCCESS)
+    status = prepareCRC_step2MultipleCells(cuda_strm);
+    if(status != CUPHY_STATUS_SUCCESS)
     {
         return status;
     }
@@ -3039,6 +3064,25 @@ cuphyStatus_t PdschTx::RunMultipleCells(const cudaStream_t& cuda_strm, bool ref_
     ldpc_streams[0] = cuda_strm;
     ran_pipeline    = true;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    if (m_fused_stream_ready)
+    {
+        if (m_raw_tb_crc.func)
+            CU_CHECK_EXCEPTION(launch_kernel(m_raw_tb_crc, cuda_strm));
+        CU_CHECK_EXCEPTION(launch_kernel(m_fused_crc_ldpc, cuda_strm));
+        if (!m_fused_stream_maps_data)
+            runRateMatchingMultipleCells(cuda_strm, ref_check);
+        else if (ref_check)
+            failed_ref_checks += (refCheckModulationMultipleCells(cuda_strm) != 0);
+        if (ref_check)
+        {
+            failed_ref_checks += (refCheckCRCMultipleCells(cuda_strm) != 0);
+            failed_ref_checks += (refCheckLDPCMultipleCells(cuda_strm) != 0);
+            failed_ref_checks += (refCheckTxDataMultipleCells(cuda_strm) != 0);
+        }
+        return (failed_ref_checks == 0) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    }
+#endif
     if(graph_mode)
     {
         {
@@ -3200,6 +3244,7 @@ void PdschTx::createCompactGraphsIfSupported()
         return;
     }
 
+    m_fused_stream_supported = true;
     try
     {
         auto single_cb = createCompactGraph(false);
@@ -3266,12 +3311,20 @@ CUresult PdschTx::CompactGraph::update(const CompactGraphParams& params) const
     return CUDA_SUCCESS;
 }
 
-CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
+bool PdschTx::isCompactSingleTbSlot() const
+{
+    const auto& group = *dynamic_params->pCellGrpDynPrm;
+    return num_cells == 1 && num_TBs == 1 && total_LDPC_kernel_configs == 1 &&
+           kernel_params[0].testModel == 0 && group.nCsiRsPrms == 0 && group.nPrecodingMatrices == 0 &&
+           (dynamic_params->procModeBmsk & PDSCH_PROC_MODE_SETUP_ONCE_FALLBACK) == 0;
+}
+
+bool PdschTx::prepareFusedEncode(bool multiple_cbs)
 {
     const auto& tb = kernel_params[0];
     if (REVERT_TO_ASYNC_COPIES != 1 || pdsch_data_in_is_gpu_buffer || !d_prepare_crc_input_buffer ||
         tb.tbStartOffset % alignof(uint32_t) != 0)
-        return nullptr;
+        return false;
 
     // Each raw segment starts on a byte boundary. The final segment includes
     // the TB CRC when the TB is split into more than one code block.
@@ -3279,24 +3332,38 @@ CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
     const uint32_t segment_bits = tb.K - tb.F - crc_bits;
     const uint64_t expected_bytes = tb.tbSize + (multiple_cbs ? 3u : 0u);
     if (segment_bits % 8 != 0 || static_cast<uint64_t>(segment_bits / 8) * tb.num_CBs != expected_bytes)
-        return nullptr;
+        return false;
 
     const auto& crc = *m_crc_encode_launch_cfg;
     m_raw_crc = *static_cast<const crcEncodeDescr_t*>(crc.m_desc);
     m_raw_crc.d_inputTransportBlocks = reinterpret_cast<const uint32_t*>(
         d_prepare_crc_input_buffer.get() + tb.tbStartOffset);
-    if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc,
-                               crc, m_ldpc_encode_launch_cfg[0], tb.Zc, *m_dmrs_launch_cfg))
-        return nullptr;
+    // The final CB can reduce one 32-bit TB word per thread.
+    const bool fold_tb_crc = !graph_mode && multiple_cbs &&
+                             expected_bytes <= PDSCH_FOLDED_TB_THREADS * sizeof(uint32_t);
+    const unsigned direct_res_per_cb = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
+                                           ? directMapREsPerCb(tb, h_dmrs_params[0]) : 0;
+    if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc, crc,
+                               m_ldpc_encode_launch_cfg[0], tb, *m_dmrs_launch_cfg, fold_tb_crc, direct_res_per_cb))
+        return false;
+    m_fused_stream_maps_data = direct_res_per_cb != 0;
 
-    if (multiple_cbs)
+    m_raw_tb_crc = {};
+    if (multiple_cbs && !fold_tb_crc && !m_fused_stream_maps_data)
     {
         m_raw_tb_crc = crc.m_kernelNodeParams[0];
         m_raw_tb_crc_arg = &m_raw_crc;
         m_raw_tb_crc.kernelParams = &m_raw_tb_crc_arg;
         if (!setupPdschRawTbCrc(m_raw_tb_crc))
-            return nullptr;
+            return false;
     }
+    return true;
+}
+
+CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
+{
+    if (!prepareFusedEncode(multiple_cbs))
+        return nullptr;
 
     const CompactGraphParams params{
         nullptr,
@@ -3333,12 +3400,8 @@ CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
 
 CUgraphExec PdschTx::updateCompactGraph()
 {
-    const auto& group = *dynamic_params->pCellGrpDynPrm;
     // Use the general graph for the first Setup/Run so a later fallback can reuse it.
-    if (!m_compact_graphs_enabled || !m_general_graph_launched ||
-        num_cells != 1 || num_TBs != 1 || total_LDPC_kernel_configs != 1 ||
-        kernel_params[0].testModel != 0 || group.nCsiRsPrms != 0 || group.nPrecodingMatrices != 0 ||
-        (dynamic_params->procModeBmsk & PDSCH_PROC_MODE_SETUP_ONCE_FALLBACK) != 0)
+    if (!m_compact_graphs_enabled || !m_general_graph_launched || !isCompactSingleTbSlot())
         return nullptr;
 
     const bool multiple_cbs = cell_max_CBs > 1;

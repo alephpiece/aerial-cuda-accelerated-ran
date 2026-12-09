@@ -386,7 +386,7 @@ cuphyStatus_t launch(
 __global__ void crcDownlinkPdschCodeBlocksKernel(const __grid_constant__ crcEncodeDescr_t desc)
 {
     extern __shared__ uint32_t shmemBuf[];
-    buildPdschCodeBlock(desc, shmemBuf);
+    buildPdschCodeBlock(desc, shmemBuf, blockIdx.x);
 }
 
 // KERNEL computing CRC of transport block; two levels (block and grid) of
@@ -427,38 +427,10 @@ __global__ void crcDownlinkPdschTransportBlockKernel(const __grid_constant__ crc
     // Word size
     tbBase >>= 2; // divide by sizeof(uint32_t)
 
-    const auto loadWord = [&](uint32_t i) {
-        if constexpr (RawInput)
-            return pdschInputWord(inputTBs + tbBase, i, tbPrmsArray[blockIdx.y].tbSize);
-        return inputTBs[tbBase + i];
-    };
-
     uint32_t crc = 0;
     if (tid < tbSize)
-    {
-        const uint32_t current = loadWord(tid);
-        const uint32_t previous = (tid && tbShiftBytes) ? loadWord(tid - 1) : 0;
-        const uint64_t pair = (static_cast<uint64_t>(current) << 32) | previous;
-        uint32_t inVal = pair >> (32 - tbShiftBytes * 8);
-        if (!RawInput && reverseBytes)
-            inVal = swap<32>(__brev(inVal));
-
-        int      offset = G_CRC_24_A_P_LUT_SIZE - tbSize + tid;
-        uint32_t tabVal;
-
-        if(tid == tbSize - 1)
-        {
-            inVal  = inVal << 24;
-            tabVal = 1;
-        }
-        else
-            tabVal = G_CRC_24_A_P_LUT[offset + 1];
-
-        crc = mulModCRCPolyLUT<uint32_t, 24>(inVal,
-                                             tabVal,
-                                             G_CRC_24_A_256_LUT,
-                                             *POLY_A);
-    }
+        crc = pdschTbCrcWord<RawInput>(inputTBs + tbBase, tbPrmsArray[blockIdx.y].tbSize,
+                                       tid, tbSize, tbShiftBytes, reverseBytes, *POLY_A);
 
     //    __syncthreads();
     crc = xorReductionWarpShared<uint32_t>(crc, shmemBuf);

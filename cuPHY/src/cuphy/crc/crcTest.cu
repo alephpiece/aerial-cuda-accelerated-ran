@@ -285,7 +285,7 @@ int CRC_GPU_UPLINK_PUSCH_TEST(bool timeIt)
     return passed;
 }
 
-int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no effect!
+int CRC_GPU_DOWNLINK_PDSCH(bool timeIt)
 {
     uint32_t  nTBs                    = 2;
     uint32_t* nCodeBlocks             = new uint32_t[nTBs];
@@ -304,9 +304,10 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
 
     for(int i = 0; i < nTBs; i++)
     {
-        codeBlockByteSizes[i]    = 1056;
+        // Different CB lengths and counts exercise both output offsets for the second TB.
+        codeBlockByteSizes[i]    = (i == 0) ? 1056 : 1024;
         crcByteSizes[i]          = 3;
-        nCodeBlocks[i]           = 2;
+        nCodeBlocks[i]           = (i == 0) ? 3 : 2;
         fillerByteSizes[i]       = 0;
         tensorStrideByteSizes[i] = 0;
 
@@ -330,26 +331,18 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
     uint32_t*    codeBlocks            = new uint32_t[totalOutTBByteSizes >> 2];
 
     memset(goldenTransportBlocks, 0, totalInTBByteSize);
-    memset(codeBlocks, 0, totalOutTBByteSizes);
 
-    uint32_t tbOutBytes = 0;
     uint32_t tbBytes    = 0;
-    uint8_t* outputs    = (uint8_t*)codeBlocks;
     for(int t = 0; t < nTBs; t++)
     {
         uint32_t cbBytes    = 0;
-        uint32_t cbOutBytes = 0;
         for(int i = 0; i < nCodeBlocks[t]; i++)
         {
             // Set the input
             memset(goldenTransportBlocks + tbBytes + cbBytes,
                    rand(),
                    codeBlockDataByteSizes[t]);
-            memcpy(outputs + tbOutBytes + cbOutBytes,
-                   goldenTransportBlocks + tbBytes + cbBytes,
-                   codeBlockDataByteSizes[t]);
             cbBytes += codeBlockDataByteSizes[t];
-            cbOutBytes += totalCodeBlockByteSizes[t];
         }
         tbPrmsArray[t].num_CBs             = nCodeBlocks[t];
         tbPrmsArray[t].K                   = codeBlockByteSizes[t] * 8;
@@ -368,12 +361,7 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
                    nCodeBlocks[t] * codeBlockDataByteSizes[t] - 3,
                0,
                3);
-        memset(outputs + tbOutBytes + (nCodeBlocks[t] - 1) * totalCodeBlockByteSizes[t] +
-                   codeBlockDataByteSizes[t] - 3,
-               0,
-               3);
         tbBytes += tbPaddedByteSizes[t];
-        tbOutBytes += totalCodeBlockByteSizes[t] * nCodeBlocks[t];
     }
 
     //input
@@ -382,13 +370,11 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
 
     //output
 
-    unique_device_ptr<uint32_t> d_CBCRCs     = make_unique_device<uint32_t>(nTBs * nCodeBlocks[0]);
+    unique_device_ptr<uint32_t> d_CBCRCs     = make_unique_device<uint32_t>(totalNCodeBlocks);
     unique_device_ptr<uint32_t> d_TBCRCs     = make_unique_device<uint32_t>(nTBs);
     unique_device_ptr<uint8_t>  d_codeBlocks = make_unique_device<uint8_t>(totalOutTBByteSizes);
 
     cudaMemcpy(d_transportBlocks.get(), (uint32_t*)goldenTransportBlocks, totalInTBByteSize, cudaMemcpyHostToDevice);
-
-    //cudaMemcpy(d_codeBlocks.get(), (uint8_t*)codeBlocks, totalOutTBByteSizes, cudaMemcpyHostToDevice);
 
     CUDA_CHECK(cudaMemcpy(d_tbPrmsArray.get(), tbPrmsArray, sizeof(PdschPerTbParams) * nTBs, cudaMemcpyHostToDevice));
 
@@ -447,10 +433,11 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
 
     CUDA_CHECK(cudaMemcpy((uint8_t*)codeBlocks, d_codeBlocks.get(), totalOutTBByteSizes, cudaMemcpyDeviceToHost));
 
-    tbOutBytes = 0;
+    uint32_t tbOutBytes = 0;
     tbBytes    = 0;
 
     int passed = 1;
+    uint32_t first_cb = 0;
 
     for(int t = 0; t < nTBs; t++)
     {
@@ -461,6 +448,10 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
                                                   0,
                                                   1);
         goldenTBCRCs[t] = tbcrc;
+        // The last CB includes the TB CRC. Assemble its reference payload from the CPU result.
+        uint8_t* tbPayload = goldenTransportBlocks + tbBytes;
+        for (unsigned byte = 0; byte < 3; ++byte)
+            tbPayload[tbPrmsArray[t].tbSize + byte] = static_cast<uint8_t>(tbcrc >> (8 * byte));
 
         // Compare standalone per-TB CRC w/ per-TB CRC inserted in code blocks buffer
         // Compute pointer to per-TB CRC in the CB buffer. Subtract 6 because of 3B for per-TB CRC
@@ -482,14 +473,19 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
         for(int i = 0; i < nCodeBlocks[t]; i++)
         {
             uint8_t* cbPtr = (uint8_t*)codeBlocks + i * totalCodeBlockByteSizes[t] + tbOutBytes;
-            // TODO It'd be better not to use the buffer (pointed by cbPtr) w/ the GPU generated CRCs to compute the CPU CRCs.
-            uint32_t crc = computeCRC<uint32_t, 24>((uint8_t*)cbPtr,
+            uint8_t* expectedPayload = tbPayload + i * codeBlockDataByteSizes[t];
+            if (memcmp(cbPtr, expectedPayload, codeBlockDataByteSizes[t]) != 0)
+            {
+                NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "TB {}, CB {}: code block payload mismatch", t, i);
+                passed = 0;
+            }
+            uint32_t crc = computeCRC<uint32_t, 24>(expectedPayload,
                                                     codeBlockDataByteSizes[t],
                                                     G_CRC_24_B,
                                                     0,
                                                     1);
 
-            goldenCRCs[t * nCodeBlocks[t] + i] = crc;
+            goldenCRCs[first_cb + i] = crc;
 
             // Also compare the per-CB CRCs CRC written in the CB buffer w/ the standalone per-CB CRC.
             uint8_t* tmp           = cbPtr + codeBlockDataByteSizes[t];
@@ -506,6 +502,7 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
         }
         tbBytes += tbPaddedByteSizes[t];
         tbOutBytes += nCodeBlocks[t] * totalCodeBlockByteSizes[t];
+        first_cb += nCodeBlocks[t];
     }
 
     if(status != CUPHY_STATUS_SUCCESS)
@@ -532,6 +529,10 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
     delete[] fillerByteSizes;
     delete[] tensorStrideByteSizes;
     delete[] totalCodeBlockByteSizes;
+    delete[] tbPaddedByteSizes;
+    delete[] tbPrmsArray;
+    delete[] goldenTBCRCs;
+    delete[] goldenCRCs;
     delete[] goldenTransportBlocks;
     delete[] crcs;
     delete[] tbCRCs;
@@ -1213,12 +1214,8 @@ TEST(CRC_SINGLE_SMALL_CB_GPU_UPLINK_PUSCH, 16)
     EXPECT_EQ(CRC_SINGLE_SMALL_CB_GPU_UPLINK_PUSCH_TEST(false), 1);
 }
 
-//int cb_num_array[20] = {51, 44, 26, 18, 10, 383, 330, 195, 135, 75, 501, 429, 251, 174, 91, 752, 644, 377, 261, 137};
 TEST(CRC_GPU_DOWNLINK_PDSCH, 24B_24A)
 {
-    /*for (int i = 0; i < 20; i++){
-        EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH(false, cb_num_array[i]), 1); // FIXME the 2nd argument is not used.
-    }*/
     EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH(false), 1);
 }
 
