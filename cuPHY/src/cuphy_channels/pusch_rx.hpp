@@ -417,7 +417,7 @@ private:
 
     // kernel launch for early-HARQ full slot proc or post-frontloaded DMRS full slot proc
     void fullSlotKernelLaunch();
-    bool measureWithFrontLoadedDmrs() const;
+    bool usesSingleStreamFrontLoadedDmrs() const;
     void launchFullSlotMeasurements();
 #if defined(__HIP_PLATFORM_AMD__)
     std::optional<cudaStream_t> m_preparedStream;

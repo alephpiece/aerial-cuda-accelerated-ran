@@ -8134,11 +8134,13 @@ void prepareShortPuschHarq(ShortPuschHarq& params, const CUDA_KERNEL_NODE_PARAMS
                            void* harq, const void* llrBase, bool descramble)
 {
     params.output = nullptr;
+    const bool supportedQam = tb.Qm == 2 || tb.Qm == 4 || tb.Qm == 6 || tb.Qm == 8;
     const unsigned punctured = 2u * tb.Zc;
     // One new codeword, no wrap or combining. The data, filler, puncture and zero spans are disjoint.
     if (!harq || !llrBase || tb.num_CBs != 1 || tb.firstCodeBlockIndex || !tb.ndi || tb.k0 || tb.uciOnPuschFlag ||
-        tb.Nl != 1 || tb.nBBULayers != 1 || tb.K < punctured + tb.F || tb.encodedSize < tb.K - punctured - tb.F ||
-        tb.encodedSize + 2u * tb.F > tb.Ncb || !tb.Qm || tb.encodedSize % tb.Qm ||
+        tb.enableTfPrcd || !supportedQam || tb.Nl != 1 || tb.nBBULayers != 1 ||
+        tb.K < punctured + tb.F || tb.encodedSize < tb.K - punctured - tb.F ||
+        tb.encodedSize + 2u * tb.F > tb.Ncb || tb.encodedSize % tb.Qm ||
         tb.encodedSize > 32 * ShortPuschHarq::maxGoldWords || soft.gridDimY != 1 || soft.gridDimZ != 1 ||
         soft.blockDimX != CUPHY_N_TONES_PER_PRB || soft.blockDimZ != 1)
         return;

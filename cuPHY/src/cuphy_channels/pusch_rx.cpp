@@ -2287,7 +2287,7 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
 
 #if defined(__HIP_PLATFORM_AMD__)
         const auto& soft = m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH];
-        if (setupRateMatchStatus == CUPHY_STATUS_SUCCESS && !m_cudaGraphModeEnabled && measureWithFrontLoadedDmrs() &&
+        if (setupRateMatchStatus == CUPHY_STATUS_SUCCESS && !m_cudaGraphModeEnabled && usesSingleStreamFrontLoadedDmrs() &&
             m_nUes == 1 && m_nSchUes == 1 && m_ldpcPrms.useHalf && m_pHarqBuffers && soft.nCfgs == 1 &&
             !m_rateMatchLaunchCfg.enableResetBuffer && !m_rateMatchLaunchCfg.enableClampBuffer)
         {
@@ -4726,7 +4726,7 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
                    m_cuphyPuschCellGrpDynPrm.nUeGrps * sizeof(cuphyPuschRxUeGrpPrms_t);
     }
     const bool sparseChEst = dynBytes < m_kernelDynDescr.byteCount() &&
-        (!m_subSlotProcessingFrontLoadedDmrsEnabled || measureWithFrontLoadedDmrs()) && !m_cudaGraphModeEnabled &&
+        (!m_subSlotProcessingFrontLoadedDmrsEnabled || usesSingleStreamFrontLoadedDmrs()) && !m_cudaGraphModeEnabled &&
         !m_chEstSettings.puschrxChestFactorySettingsFilename &&
         m_chEstSettings.chEstAlgo != PUSCH_CH_EST_ALGO_TYPE_RKHS;
     if (sparseChEst)
@@ -5641,7 +5641,7 @@ void PuschRx::subSlotKernelLaunch()
 
     if((m_subSlotProcessingFrontLoadedDmrsEnabled) && (!m_earlyHarqModeEnabled))
     {
-        if (measureWithFrontLoadedDmrs())
+        if (usesSingleStreamFrontLoadedDmrs())
             launchFullSlotMeasurements();
         return;
     }
@@ -5807,9 +5807,9 @@ void PuschRx::subSlotKernelLaunch()
 
 }
 
-// In single-stream mode the front-loaded pilot pass already produced H,
-// noise power and inverse error variances. RSSI reads pilot symbols only.
-bool PuschRx::measureWithFrontLoadedDmrs() const
+// The single-stream pilot pass produces the channel estimate, noise power and
+// inverse error variances before the data symbols arrive.
+bool PuschRx::usesSingleStreamFrontLoadedDmrs() const
 {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH)
     return m_subSlotProcessingFrontLoadedDmrsEnabled && !m_earlyHarqModeEnabled &&
@@ -6165,7 +6165,7 @@ void PuschRx::fullSlotKernelLaunch()
     }
 
 
-    if (!measureWithFrontLoadedDmrs())
+    if (!usesSingleStreamFrontLoadedDmrs())
         launchFullSlotMeasurements();
 
 #ifdef PUSCH_RX_ENABLE_MULTI_STREAM_LAUNCH
