@@ -17,3 +17,5 @@ struct CuphyHipPuschInitialization
 };
 
 hipError_t cuphyHipInitializePusch(CuphyHipPuschInitialization batch, hipStream_t stream);
+
+hipError_t cuphyHipPreparePuschStream(hipStream_t stream);

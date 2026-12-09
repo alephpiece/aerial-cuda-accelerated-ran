@@ -40,6 +40,12 @@
 #include <cufftdx.hpp>
 using namespace cooperative_groups;
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "short_pusch_harq.hpp"
+#include "rate_matching/rate_matching.hpp"
+#include "descrambling/descrambling.cuh"
+#endif
+
 namespace channel_eq
 {
 // #define ENABLE_PROFILING
@@ -3585,9 +3591,9 @@ template <typename TStorageIn,
           typename TStorageOut,
           typename TCompute,
           uint32_t N_BS_ANTS,            // # of BS antenna (# of cols of C matrix) [difficult to remove as this is used by cooperative groups.]
-          uint16_t SYMBOL_BITMASK>
+          uint16_t SYMBOL_BITMASK, class HarqWriter = void>
 __device__ void
-eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr, const puschRxChEqSoftDemapDynDescr_t &dynDescr)
+eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr, const puschRxChEqSoftDemapDynDescr_t &dynDescr, const HarqWriter* harq = nullptr)
 {
     // Early exit check
     // The grid is sized to process the max # of PRBs in a given heterogenous config. Exit if the PRB to be
@@ -3903,6 +3909,12 @@ eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr, const puschRx
     #error "Unsupported EQ_SOFT_DEMAP_USE_TEX value"
 #endif
 
+
+        if constexpr (!std::is_void_v<HarqWriter>)
+        {
+            if (nDmrsCdmGrpsNoData != 1 || write_flag)
+                harq->store(nDmrsCdmGrpsNoData == 1 ? LLRCdm1dst : LLRdst);
+        }
 
     }
     else if(enableTfPrcd==1)
@@ -8071,5 +8083,104 @@ cuphyStatus_t puschRxChEq::setupSoftDemapAfterDft(cuphyPuschRxUeGrpPrms_t*      
 
 
 
+
+#if defined(__HIP_PLATFORM_AMD__)
+namespace
+{
+struct ShortHarqWriter
+{
+    const ShortPuschHarq& p;
+
+    __device__ void initialize() const
+    {
+        const unsigned thread = (blockIdx.x * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;
+        const unsigned stride = gridDim.x * blockDim.y * blockDim.x;
+        for (unsigned i = thread; i < p.punctured; i += stride)
+            p.output[i] = __float2half(0);
+        for (unsigned i = thread; i < p.filler; i += stride)
+            p.output[p.punctured + p.systematic + i] = __float2half(LLR_MAX_ABS_VALUE);
+        for (unsigned i = p.encoded + p.filler + thread; i < p.circular; i += stride)
+            p.output[p.punctured + i] = __float2half(0);
+    }
+
+    __device__ void store(const __half* llr) const
+    {
+        const unsigned symbol = (llr - p.llrBase) / QAM_STRIDE;
+        if (symbol >= p.symbols) return;
+        for (unsigned i = 0; i < p.qm; ++i)
+        {
+            const unsigned bit = symbol * p.qm + i;
+            const unsigned sign = (p.gold[bit / 32] >> (bit % 32)) & 1;
+            const __half value = __ushort_as_half(__half_as_ushort(llr[i]) ^ (sign << 15));
+            const unsigned k = symbol + i * p.symbols;
+            p.output[p.punctured + k + (k >= p.systematic ? p.filler : 0)] =
+                __hmax(__hmin(value, __float2half(LLR_MAX_ABS_VALUE)), __float2half(-LLR_MAX_ABS_VALUE));
+        }
+    }
+};
+
+__global__ void softDemapToShortHarq(puschRxChEqStatDescr_t* stat,
+                                     const __grid_constant__ puschRxChEqSoftDemapDynDescr_t dyn,
+                                     const __grid_constant__ ShortPuschHarq params)
+{
+    ShortHarqWriter writer{params};
+    writer.initialize();
+    eqMmseSoftDemapKernel_v4<float, __half, __half, float, 4, CUPHY_PUSCH_RX_SOFT_DEMAPPER_FULL_SLOT_SYMBOL_BITMASK>(
+        stat, dyn, &writer);
+}
+}
+
+void prepareShortPuschHarq(ShortPuschHarq& params, const CUDA_KERNEL_NODE_PARAMS& soft, const PerTbParams& tb,
+                           void* harq, const void* llrBase, bool descramble)
+{
+    params.output = nullptr;
+    const bool supportedQam = tb.Qm == 2 || tb.Qm == 4 || tb.Qm == 6 || tb.Qm == 8;
+    const unsigned punctured = 2u * tb.Zc;
+    // One new codeword, no wrap or combining. The data, filler, puncture and zero spans are disjoint.
+    if (!harq || !llrBase || tb.num_CBs != 1 || tb.firstCodeBlockIndex || !tb.ndi || tb.k0 || tb.uciOnPuschFlag ||
+        tb.enableTfPrcd || !supportedQam || tb.Nl != 1 || tb.nBBULayers != 1 ||
+        tb.K < punctured + tb.F || tb.encodedSize < tb.K - punctured - tb.F ||
+        tb.encodedSize + 2u * tb.F > tb.Ncb || tb.encodedSize % tb.Qm ||
+        tb.encodedSize > 32 * ShortPuschHarq::maxGoldWords || soft.gridDimY != 1 || soft.gridDimZ != 1 ||
+        soft.blockDimX != CUPHY_N_TONES_PER_PRB || soft.blockDimZ != 1)
+        return;
+
+    cudaFunction_t expected{};
+    CUDA_CHECK(cudaGetFuncBySymbol(&expected, reinterpret_cast<const void*>(
+        eqMmseSoftDemapKernel<float, __half, __half, float, 4, CUPHY_PUSCH_RX_SOFT_DEMAPPER_FULL_SLOT_SYMBOL_BITMASK>)));
+    if (soft.func != expected) return;
+    params.output = static_cast<__half*>(harq);
+    params.llrBase = static_cast<const __half*>(llrBase);
+    params.punctured = punctured;
+    params.systematic = tb.K - punctured - tb.F;
+    params.filler = tb.F;
+    params.circular = tb.Ncb;
+    params.encoded = tb.encodedSize;
+    params.qm = tb.Qm;
+    params.symbols = tb.encodedSize / tb.Qm;
+    const unsigned words = (tb.encodedSize + 31) / 32;
+    if (!descramble)
+    {
+        std::fill_n(params.gold, words, 0u);
+        return;
+    }
+    uint32_t x1 = 1, x2 = tb.cinit & 0x7fffffffu;
+    // The PUSCH Gold sequence starts after the initial 1600 LFSR steps.
+    for (unsigned i = 0; i < 1600 / 32; ++i)
+    {
+        descrambling::fibonacciLFSR1_n32(x1);
+        descrambling::fibonacciLFSR2_n32(x2);
+    }
+    for (unsigned i = 0; i < words; ++i)
+        params.gold[i] = descrambling::fibonacciLFSR1_n32(x1) ^ descrambling::fibonacciLFSR2_n32(x2);
+}
+
+void launchShortPuschHarq(const CUDA_KERNEL_NODE_PARAMS& soft, const ShortPuschHarq& params, cudaStream_t stream)
+{
+    void* args[] = {soft.kernelParams[0], soft.kernelParams[1], const_cast<ShortPuschHarq*>(&params)};
+    CUDA_CHECK(cudaLaunchKernel(reinterpret_cast<const void*>(softDemapToShortHarq), dim3(soft.gridDimX),
+                                dim3(soft.blockDimX, soft.blockDimY), args, 0, stream));
+}
+#endif
 
 } // namespace channel_eq

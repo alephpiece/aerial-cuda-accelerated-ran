@@ -802,32 +802,31 @@ cuphyStatus_t decoder::decode_tb(const cuphyLDPCDecodeDesc_t&  decodeDesc,
                  decodeDesc.config.max_iterations);
     //------------------------------------------------------------------
     // If the user doesn't specify an algorithm, choose one
-    int algoIndex = decodeDesc.config.algo;
-
-    if(0 == algoIndex)
-    {
-        algoIndex = choose_algo(decodeDesc.config);
+    const bool autoSelect = decodeDesc.config.algo == 0;
+    int algoIndex = autoSelect ? choose_algo(decodeDesc.config) : decodeDesc.config.algo;
 #if defined(__HIP_PLATFORM_AMD__)
-        if(algoIndex == LDPC_ALGO_SHM_INDEX_FP_DESC_DYN)
+    if(algoIndex == LDPC_ALGO_SHM_INDEX_FP_DESC_DYN)
+    {
+        int currentDevice = -1;
+        if(hipGetDevice(&currentDevice) != hipSuccess)
         {
-            int currentDevice = -1;
-            if(hipGetDevice(&currentDevice) != hipSuccess)
-            {
-                return CUPHY_STATUS_INTERNAL_ERROR;
-            }
+            return CUPHY_STATUS_INTERNAL_ERROR;
+        }
 
-            // Implicit streams are bound to the calling thread's current device.
-            hipDevice_t launchDevice = currentDevice;
-            if(strm && strm != hipStreamLegacy && strm != hipStreamPerThread &&
-               hipStreamGetDevice(strm, &launchDevice) != hipSuccess)
-            {
-                return CUPHY_STATUS_INVALID_ARGUMENT;
-            }
-            if(launchDevice != deviceIndex_)
-            {
-                return CUPHY_STATUS_INVALID_ARGUMENT;
-            }
+        // Implicit streams are bound to the calling thread's current device.
+        hipDevice_t launchDevice = currentDevice;
+        if(strm && strm != hipStreamLegacy && strm != hipStreamPerThread &&
+           hipStreamGetDevice(strm, &launchDevice) != hipSuccess)
+        {
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+        if(launchDevice != deviceIndex_)
+        {
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
 
+        if(autoSelect)
+        {
             // Resolve the TB descriptor on the stream's device. Restore the
             // caller's device before launching through the original stream.
             cuphyLDPCDecodeLaunchConfig_t launchConfig{};
@@ -857,8 +856,8 @@ cuphyStatus_t decoder::decode_tb(const cuphyLDPCDecodeDesc_t&  decodeDesc,
             }
             algoIndex = launchConfig.decode_desc.config.algo;
         }
-#endif
     }
+#endif
     //------------------------------------------------------------------
     // Forward to the appropriate algorithm handler
     cuphyStatus_t s = CUPHY_STATUS_INTERNAL_ERROR;
@@ -948,32 +947,30 @@ cuphyStatus_t decoder::set_normalization(cuphyLDPCDecodeConfigDesc_t& config)
 cuphyStatus_t decoder::get_launch_config(cuphyLDPCDecodeLaunchConfig_t& launchConfig) const
 {
     cuphyStatus_t s         = CUPHY_STATUS_INTERNAL_ERROR;
-    auto           algoIndex = launchConfig.decode_desc.config.algo;
-    //------------------------------------------------------------------
-    // If the caller doesn't specify an algorithm, choose one
-    if(0 == algoIndex)
+    const bool autoSelect = launchConfig.decode_desc.config.algo == 0;
+    const int algoIndex = autoSelect ? choose_algo(launchConfig.decode_desc.config) : launchConfig.decode_desc.config.algo;
+    if(autoSelect && algoIndex < 0)
     {
-        const auto chosenAlgoIndex = choose_algo(launchConfig.decode_desc.config);
-        if(chosenAlgoIndex < 0)
+        return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+    }
+#if defined(__HIP_PLATFORM_AMD__)
+    if(algoIndex == LDPC_ALGO_SHM_INDEX_FP_DESC_DYN)
+    {
+        const auto& config = launchConfig.decode_desc.config;
+        if(autoSelect && config.BG != 1 && config.BG != 2)
         {
             return CUPHY_STATUS_UNSUPPORTED_CONFIG;
         }
-#if defined(__HIP_PLATFORM_AMD__)
-        if(chosenAlgoIndex == LDPC_ALGO_SHM_INDEX_FP_DESC_DYN)
-        {
-            const auto& config = launchConfig.decode_desc.config;
-            if(config.BG != 1 && config.BG != 2)
-            {
-                return CUPHY_STATUS_UNSUPPORTED_CONFIG;
-            }
 
-            // The function handle is resolved for the current device, which
-            // must match the device on which this decoder was created.
-            int launchDevice = -1;
-            if(hipGetDevice(&launchDevice) != hipSuccess || launchDevice != deviceIndex_)
-            {
-                return CUPHY_STATUS_INTERNAL_ERROR;
-            }
+        // Kernel handles are resolved on the current device.
+        int launchDevice = -1;
+        if(hipGetDevice(&launchDevice) != hipSuccess || launchDevice != deviceIndex_)
+        {
+            return CUPHY_STATUS_INTERNAL_ERROR;
+        }
+
+        if(autoSelect)
+        {
             const int blockLimit = max_shmem_per_block_optin();
 
             for(const auto candidate : {LDPC_ALGO_SHM_INDEX_FP_DESC_DYN,
@@ -1016,10 +1013,12 @@ cuphyStatus_t decoder::get_launch_config(cuphyLDPCDecodeLaunchConfig_t& launchCo
             }
             return CUPHY_STATUS_UNSUPPORTED_CONFIG;
         }
+    }
 #endif
-        gsl_Expects(chosenAlgoIndex <= std::numeric_limits<int16_t>::max());
-        algoIndex = static_cast<int16_t>(chosenAlgoIndex);
-        launchConfig.decode_desc.config.algo = algoIndex;
+    if(autoSelect)
+    {
+        gsl_Expects(algoIndex <= std::numeric_limits<int16_t>::max());
+        launchConfig.decode_desc.config.algo = static_cast<int16_t>(algoIndex);
     }
     //------------------------------------------------------------------
     // Forward to the appropriate algorithm handler

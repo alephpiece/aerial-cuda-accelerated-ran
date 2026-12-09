@@ -18,6 +18,7 @@
 //#define CUPHY_DEBUG 1
 
 #include <assert.h>
+#include <utility>
 #include "ldpc2_desc.cuh"
 #include "ldpc2_c2v.cuh"
 #include "ldpc2_app_address_fp_desc.cuh"
@@ -389,6 +390,70 @@ void ldpc2_BG2_reg_index_fp_desc_dyn_small_tb(cuphyLDPCDecodeDesc_t decodeDesc, 
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+// A single lifted check belongs to one lane. The fixed circulant positions
+// eliminate per-edge descriptor reads. The row processor still owns all FP16
+// arithmetic, normalization and previous-iteration check messages.
+template <int Z, int Row, size_t Edge>
+__device__ __forceinline__ int smallAppIndex(int lane)
+{
+    return vnode_base_offset<2, Z, Row, Edge>::value +
+           ((lane + vnode_shift_mod<2, Z, Row, Edge>::value) & (Z - 1));
+}
+
+template <int Z, int Row, class Cache, size_t... Edge>
+__device__ __forceinline__ void updateSmallRow(Cache& cache, const cuphyLDPCDecodeConfigDesc_t& cfg,
+                                                int offset, int lane, std::index_sequence<Edge...>)
+{
+    int address[] = {static_cast<int>(sizeof(__half)) * smallAppIndex<Z, Row, Edge>(lane)...};
+    word_t app[app_num_words<__half, 2, Row>::value];
+    cache.template process_row<Row>(cfg, app, address, offset);
+}
+
+template <int Z, int Row, size_t... Edge>
+__device__ __forceinline__ uint16_t smallParity(const uint16_t* app, int lane, std::index_sequence<Edge...>)
+{
+    return (app[smallAppIndex<Z, Row, Edge>(lane)] ^ ...);
+}
+
+template <int Z, int MaxRows, int Row, bool Check, class Cache>
+__device__ __forceinline__ void visitSmallRows(Cache& cache, const cuphyLDPCDecodeConfigDesc_t& cfg,
+                                                int offset, const uint16_t* app, int lane, uint16_t& parity)
+{
+    using Edges = std::make_index_sequence<row_degree<2, Row>::value>;
+    if constexpr (Check)
+        parity |= smallParity<Z, Row>(app, lane, Edges{});
+    else
+    {
+        updateSmallRow<Z, Row>(cache, cfg, offset, lane, Edges{});
+        __syncthreads();
+    }
+    if constexpr (Row + 1 < MaxRows)
+    {
+        if (Row + 1 < cfg.num_parity_nodes)
+            visitSmallRows<Z, MaxRows, Row + 1, Check>(cache, cfg, offset, app, lane, parity);
+    }
+}
+
+template <int Z, int MaxRows>
+__device__ void decodeSmallRows(const cuphyLDPCDecodeConfigDesc_t& cfg, char* shared, int offset)
+{
+    using Config = ldpc2_reg_index_fp_desc_dyn_compact_kernel_config<2, MaxRows>;
+    typename Config::c2v_cache_t cache(cfg);
+    cache.init();
+    const auto* app = reinterpret_cast<const uint16_t*>(shared);
+    for (int iteration = 0; iteration < cfg.max_iterations; ++iteration)
+    {
+        uint16_t parity = 0;
+        visitSmallRows<Z, MaxRows, 0, false>(cache, cfg, offset, app, threadIdx.x, parity);
+        if (cfg.flags & CUPHY_LDPC_DECODE_EARLY_TERM)
+        {
+            visitSmallRows<Z, MaxRows, 0, true>(cache, cfg, offset, app, threadIdx.x, parity);
+            if (!__syncthreads_or((parity & 0x8000u) != 0))
+                break;
+        }
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////
 // BG2 latency specialization for configurations with <= 23 parity rows.
 extern "C"
@@ -401,11 +466,18 @@ void ldpc2_BG2_reg_index_fp_desc_dyn_small_23_tb(cuphyLDPCDecodeDesc_t decodeDes
 
     kernel_config_t::llr_loader_t::load_sync(smem, decodeDesc, blockIdx.x);
     const int SMEM_OFFSET = static_cast<int>(__cvta_generic_to_shared(smem));
-    kernel_config_t::sched_t sched(decodeDesc.config, bgdesc, SMEM_OFFSET, threadIdx.x);
-    for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
+    if (decodeDesc.config.Z == 16 && decodeDesc.config.num_parity_nodes <= 8)
+        decodeSmallRows<16, 8>(decodeDesc.config, smem, SMEM_OFFSET);
+    else if (decodeDesc.config.Z == 8)
+        decodeSmallRows<8, 23>(decodeDesc.config, smem, SMEM_OFFSET);
+    else
     {
-        sched.do_iteration_23();
-        if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
+        kernel_config_t::sched_t sched(decodeDesc.config, bgdesc, SMEM_OFFSET, threadIdx.x);
+        for(int iter = 0; iter < decodeDesc.config.max_iterations; ++iter)
+        {
+            sched.do_iteration_23();
+            if((decodeDesc.config.flags & CUPHY_LDPC_DECODE_EARLY_TERM) && sched.parity_checks_pass()) break;
+        }
     }
 
     // This specialization launches exactly one Z=8/16/32 codeword per CTA on

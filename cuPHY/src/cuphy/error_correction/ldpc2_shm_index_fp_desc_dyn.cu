@@ -18,6 +18,7 @@
 //#define CUPHY_DEBUG 1
 
 #include <assert.h>
+#include <cstring>
 #include "ldpc2_desc.cuh"
 #include "ldpc2_c2v.cuh"
 #include "ldpc2_app_address_fp_desc.cuh"
@@ -358,6 +359,216 @@ __device__ __forceinline__ void bg2_process_row(
     message.store(state);
 }
 
+// Register-resident previous edge messages for the short, fixed BG2 schedules.
+// The same Z-lane workgroup and shared APP layout serve the loader and both output paths.
+template<int Row, int Rows>
+struct Bg2Messages
+{
+    static constexpr int Updated = update_row_degree<2, Row>::value;
+    word_t values[(Updated + 1) / 2];
+    Bg2Messages<Row + 1, Rows> next;
+};
+
+template<int Rows>
+struct Bg2Messages<Rows, Rows> {};
+
+// Bound every binary16 operation on this fixed schedule. APP equals the input plus the
+// current messages on that variable, up to accumulated subtraction/addition roundoff.
+// For magnitude x below 65504, 1 + floor(x/2048) bounds an individual rounding error,
+// including subnormal results. All bounds are conservative integers in unscaled LLR units.
+template<int Rows>
+struct Bg2BoundGraph
+{
+    int degree[Rows]{};
+    int updated[Rows]{};
+    int column[Rows][10]{};
+};
+
+template<int Row, int Edge, int Rows>
+constexpr void bg2_bound_graph(Bg2BoundGraph<Rows>& graph)
+{
+    if constexpr (Row < Rows)
+    {
+        constexpr int Degree = row_degree<2, Row>::value;
+        static_assert(Degree <= 10);
+        if constexpr (Edge < Degree)
+        {
+            graph.column[Row][Edge] = vnode_index<2, Row, Edge>::value;
+            bg2_bound_graph<Row, Edge + 1>(graph);
+        }
+        else
+        {
+            graph.degree[Row] = Degree;
+            graph.updated[Row] = update_row_degree<2, Row>::value;
+            bg2_bound_graph<Row + 1, 0>(graph);
+        }
+    }
+}
+
+template<int Rows, int InputLimit, int Iterations>
+constexpr int bg2_app_bound()
+{
+    Bg2BoundGraph<Rows> graph{};
+    bg2_bound_graph<0, 0>(graph);
+    int messages[Rows][10]{};
+    int sum[10 + Rows]{}, drift[10 + Rows]{};
+    int peak = InputLimit;
+    auto roundoff = [](int value) { return 1 + value / 2048; };
+    for (int iter = 0; iter < Iterations; ++iter)
+        for (int row = 0; row < Rows; ++row)
+        {
+            int extrinsic[10]{};
+            for (int edge = 0; edge < graph.degree[row]; ++edge)
+            {
+                const int col = graph.column[row][edge];
+                int bound = InputLimit + sum[col] - messages[row][edge] + drift[col];
+                if (edge < graph.updated[row])
+                {
+                    drift[col] += roundoff(bound);
+                    bound += roundoff(bound);
+                }
+                if (bound >= 65504) return 65504;
+                extrinsic[edge] = bound;
+                if (peak < bound) peak = bound;
+            }
+            for (int edge = 0; edge < graph.updated[row]; ++edge)
+            {
+                int other = 65504;
+                for (int i = 0; i < graph.degree[row]; ++i)
+                    if (i != edge && other > extrinsic[i]) other = extrinsic[i];
+                // The nonnegative normalized message has magnitude <= other before rounding.
+                const int next = other + roundoff(other);
+                const int col = graph.column[row][edge];
+                sum[col] += next - messages[row][edge];
+                messages[row][edge] = next;
+                const int bound = extrinsic[edge] + next;
+                drift[col] += roundoff(bound);
+                const int rounded = bound + roundoff(bound);
+                if (rounded >= 65504) return 65504;
+                if (peak < rounded) peak = rounded;
+            }
+        }
+    return peak;
+}
+
+template<int Edge, int Count, typename Fn>
+__device__ __forceinline__ void bg2_each_edge(Fn fn)
+{
+    if constexpr (Edge < Count)
+    {
+        fn(std::integral_constant<int, Edge>{});
+        bg2_each_edge<Edge + 1, Count>(fn);
+    }
+}
+
+template<int First, int End, int Skip, int Degree>
+__device__ __forceinline__ unsigned bg2_other_minimum(const unsigned (&magnitude)[Degree])
+{
+    if constexpr (End == First + 1)
+        return First == Skip ? 0x7fffu : magnitude[First];
+    else
+    {
+        constexpr int Middle = (First + End) / 2;
+        return min(bg2_other_minimum<First, Middle, Skip>(magnitude),
+                   bg2_other_minimum<Middle, End, Skip>(magnitude));
+    }
+}
+
+template<int Degree, int Updated, bool Bounded>
+__device__ __forceinline__ void bg2_update_edges(word_t (&app)[(Degree + 1) / 2],
+                                                word_t (&messages)[(Updated + 1) / 2],
+                                                const __half2& normalization)
+{
+    constexpr int Pairs = (Updated + 1) / 2;
+#pragma unroll
+    for (int i = 0; i < Pairs; ++i)
+        app[i].f16x2 = __hsub2(app[i].f16x2, messages[i].f16x2);
+
+    if constexpr (Bounded)
+    {
+        unsigned magnitude[Degree], sign[Degree];
+        unsigned parity = 0;
+#pragma unroll
+        for (int edge = 0; edge < Degree; ++edge)
+        {
+            const unsigned bits = (app[edge / 2].u32 >> (16 * (edge & 1))) & 0xffffu;
+            magnitude[edge] = bits & 0x7fffu;
+            // The platform counts both positive and negative zero as nonpositive.
+            sign[edge] = (bits == 0) ? 0x8000u : (bits & 0x8000u);
+            parity ^= sign[edge];
+        }
+        bg2_each_edge<0, Updated>([&](auto edge) {
+            constexpr int i = decltype(edge)::value;
+            const unsigned value = bg2_other_minimum<0, Degree, i>(magnitude) | (parity ^ sign[i]);
+            if constexpr (i & 1) messages[i / 2].u16x2.y = value;
+            else                 messages[i / 2].u16x2.x = value;
+        });
+        word_t norm;
+        norm.f16x2 = normalization;
+#pragma unroll
+        for (int i = 0; i < Pairs; ++i)
+        {
+            // Each message rounds to binary16 before the APP addition. Keeping the packed
+            // multiply explicit prevents contraction of the value used by that addition.
+            asm("v_pk_mul_f16 %0, %1, %2" : "=v"(messages[i].u32) : "v"(messages[i].u32), "v"(norm.u32));
+        }
+    }
+    else
+    {
+        using Context = cC2V_row_context<__half, sign_dst_fp_t, min_sum_update_half_0, c2v_storage_t>;
+        Context context(normalization, app, std::integral_constant<int, Degree>{});
+        context.template extract<Degree, Updated, false>(messages);
+    }
+#pragma unroll
+    for (int i = 0; i < Pairs; ++i)
+        app[i].f16x2 = __hadd2(app[i].f16x2, messages[i].f16x2);
+    // An isolated extension stays in APP. No previous message is subtracted on that edge.
+    if constexpr (Degree != Updated && (Updated & 1))
+        messages[Pairs - 1] = set_high_zero(messages[Pairs - 1]);
+}
+
+template<int Z, int Row, int Edge>
+__device__ __forceinline__ unsigned bg2_app_index(unsigned lane)
+{
+    return vnode_base_offset<2, Z, Row, Edge>::value +
+           ((lane + vnode_shift_mod<2, Z, Row, Edge>::value) & (Z - 1));
+}
+
+template<int Z, int Row, int Rows, bool Bounded>
+__device__ __forceinline__ void bg2_fixed_rows(uint16_t* shared, Bg2Messages<Row, Rows>& state, const __half2& norm)
+{
+    if constexpr (Row < Rows)
+    {
+        constexpr int Degree = row_degree<2, Row>::value;
+        constexpr int Updated = update_row_degree<2, Row>::value;
+        const unsigned lane = threadIdx.x;
+        word_t app[(Degree + 1) / 2]{};
+        bg2_each_edge<0, Degree>([&](auto edge) {
+            constexpr int i = decltype(edge)::value;
+            const uint16_t v = shared[bg2_app_index<Z, Row, i>(lane)];
+            if constexpr (i & 1) app[i / 2].u16x2.y = v;
+            else                 app[i / 2].u16x2.x = v;
+        });
+        bg2_update_edges<Degree, Updated, Bounded>(app, state.values, norm);
+        bg2_each_edge<0, Updated>([&](auto edge) {
+            constexpr int i = decltype(edge)::value;
+            shared[bg2_app_index<Z, Row, i>(lane)] = (i & 1) ? app[i / 2].u16x2.y : app[i / 2].u16x2.x;
+        });
+        __syncthreads();
+        bg2_fixed_rows<Z, Row + 1, Rows, Bounded>(shared, state.next, norm);
+    }
+}
+
+template<int Z, int Rows, bool Bounded>
+__device__ __forceinline__ void bg2_fixed_decode(char* shared, const cuphyLDPCDecodeConfigDesc_t& cfg)
+{
+    static_assert((Z & (Z - 1)) == 0);
+    Bg2Messages<0, Rows> state{};
+#pragma unroll 1
+    for (int iteration = 0; iteration < cfg.max_iterations; ++iteration)
+        bg2_fixed_rows<Z, 0, Rows, Bounded>(reinterpret_cast<uint16_t*>(shared), state, cfg.norm.f16x2);
+}
+
 __device__ void bg2_decode_rows(char* shared, const cuphyLDPCDecodeConfigDesc_t& cfg,
                                 const app_loc_t<2>::bg_desc_t& graph)
 {
@@ -443,6 +654,76 @@ void ldpc2_BG2_shm_index_fp_desc_dyn_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_lo
     {
         ldpc_dec_soft_output(decodeDesc, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
     }
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+template<int Z, int Rows>
+__global__ __launch_bounds__(Z, 1) void ldpc2_bg2_fixed_tb(cuphyLDPCDecodeDesc_t desc)
+{
+#if defined(__gfx936__)
+    constexpr int MaxIterations = 10;
+    constexpr int MaxInput = 256;
+    static_assert(bg2_app_bound<Rows, MaxInput, MaxIterations>() < 65504);
+    extern __shared__ char shared[];
+    using Config = ldpc2_shm_index_fp_desc_dyn_kernel_config<2, cuphyLDPCDecodeConfigDesc_t,
+                                                             __half, ldpc2::llr_loader_variable_batch>;
+    Config::llr_loader_t::load_sync(shared, desc, blockIdx.x);
+    auto* values = reinterpret_cast<const uint16_t*>(shared);
+    unsigned largest = 0;
+#pragma unroll
+    for (int col = 0; col < 10 + Rows; ++col)
+        largest = max(largest, unsigned(values[col * Z + threadIdx.x]) & 0x7fffu);
+    word_t norm;
+    norm.f16x2 = desc.config.norm.f16x2;
+    // 0x5c00 is binary16 256. All lanes, including both waves at Z=128, must qualify.
+    if (__syncthreads_and(largest <= 0x5c00u) && desc.config.max_iterations <= MaxIterations &&
+        norm.u16x2.x == norm.u16x2.y && norm.u16x2.x <= 0x3c00u)
+        bg2_fixed_decode<Z, Rows, true>(shared, desc.config);
+    else
+        bg2_fixed_decode<Z, Rows, false>(shared, desc.config);
+
+    const auto* app = reinterpret_cast<const __half*>(shared);
+    const ldpc_dec_output_params<__half> output(desc, blockIdx.x);
+    for (int group = 0; group < (output.num_cw_bits + Z - 1) / Z; ++group)
+    {
+        const int bit = group * Z + threadIdx.x;
+        const unsigned long long votes = __ballot(bit < output.num_cw_bits && llr_hard_decision(app[bit]));
+        if ((threadIdx.x & 31) == 0 && bit < output.num_cw_bits)
+            output.dst_gmem[bit / 32] = static_cast<uint32_t>(votes >> ((threadIdx.x % warpSize) & 32));
+    }
+    if (desc.config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS)
+        ldpc_dec_soft_output(desc, app);
+#endif
+}
+#endif
+
+namespace
+{
+const void* bg2_fixed_function(const ldpc::decoder& decoder, const cuphyLDPCDecodeConfigDesc_t& cfg)
+{
+#if defined(__HIP_PLATFORM_AMD__)
+    if (cfg.BG != 2 || cfg.llr_type != CUPHY_R_16F) return nullptr;
+    const void* entry = nullptr;
+    if (cfg.Z == 32 && cfg.num_parity_nodes == 5) entry = reinterpret_cast<const void*>(ldpc2_bg2_fixed_tb<32, 5>);
+    if (cfg.Z == 64 && cfg.num_parity_nodes == 7) entry = reinterpret_cast<const void*>(ldpc2_bg2_fixed_tb<64, 7>);
+    if (cfg.Z == 128 && cfg.num_parity_nodes == 12) entry = reinterpret_cast<const void*>(ldpc2_bg2_fixed_tb<128, 12>);
+    if (!entry) return nullptr;
+
+    static thread_local int device = -1;
+    static thread_local bool gfx936 = false;
+    if (device != decoder.index())
+    {
+        cudaDeviceProp properties{};
+        if (cudaGetDeviceProperties(&properties, decoder.index()) != cudaSuccess) return nullptr;
+        gfx936 = std::strncmp(properties.gcnArchName, "gfx936", 6) == 0 &&
+                 (properties.gcnArchName[6] == '\0' || properties.gcnArchName[6] == ':');
+        device = decoder.index();
+    }
+    return gfx936 ? entry : nullptr;
+#else
+    return nullptr;
+#endif
+}
 }
 
 namespace ldpc2
@@ -573,6 +854,16 @@ cuphyStatus_t shm_index_fp_desc_dyn::decode_tb(ldpc::decoder&               dec,
         case 2:
             {
                 //------------------------------------------------------------------
+                if (const void* fixed = bg2_fixed_function(dec, decodeDesc.config))
+                {
+                    // The specialized entry takes only the descriptor and stores only APP in LDS.
+                    const size_t bytes = size_t(decodeDesc.config.Z) * (10 + decodeDesc.config.num_parity_nodes) * sizeof(__half);
+                    void* args[] = {const_cast<cuphyLDPCDecodeDesc_t*>(&decodeDesc)};
+                    const auto error = cudaLaunchKernel(fixed, grdDim, blkDim, args, bytes, strm);
+                    if (error != cudaSuccess) return CUPHY_STATUS_INTERNAL_ERROR;
+                    s = CUPHY_STATUS_SUCCESS;
+                    break;
+                }
                 // Retrieve the base graph descriptor
                 const app_loc_t<2>::bg_desc_t* bgdesc = app_loc_t<2>::get_bg_desc(decodeDesc.config.Z);
                 if(!bgdesc) break;
@@ -702,12 +993,14 @@ cuphyStatus_t shm_index_fp_desc_dyn::get_launch_config(const ldpc::decoder&     
 
     launchConfig.kernel_node_params_driver.extra          = nullptr;
     launchConfig.kernel_node_params_driver.kernelParams   = launchConfig.kernel_args;
-    launchConfig.kernel_node_params_driver.sharedMemBytes = SHMEM_SIZE;
+    const void* fixed = bg2_fixed_function(dec, launchConfig.decode_desc.config);
+    launchConfig.kernel_node_params_driver.sharedMemBytes = fixed ? size_t(Z) * (10 + NUM_PARITY_NODES) * sizeof(__half) : SHMEM_SIZE;
 
     cudaFunction_t deviceFunction;
     MemtraceDisableScope md;
-    cudaError_t    e = (BG == 1) ?  cudaGetFuncBySymbol(&deviceFunction, (void*)ldpc2_BG1_shm_index_fp_desc_dyn_tb): 
-                                    cudaGetFuncBySymbol(&deviceFunction, (void*)ldpc2_BG2_shm_index_fp_desc_dyn_tb);
+    const void* entry = fixed ? fixed : (BG == 1 ? reinterpret_cast<const void*>(ldpc2_BG1_shm_index_fp_desc_dyn_tb)
+                                                 : reinterpret_cast<const void*>(ldpc2_BG2_shm_index_fp_desc_dyn_tb));
+    cudaError_t e = cudaGetFuncBySymbol(&deviceFunction, entry);
     if (e != cudaSuccess) 
     {
         return CUPHY_STATUS_INTERNAL_ERROR;

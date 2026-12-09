@@ -19,6 +19,7 @@
 
 #include <assert.h>
 #include <cstdlib>
+#include <type_traits>
 #include "ldpc2_desc.cuh"
 #include "ldpc2_c2v.cuh"
 #include "ldpc2_app_address_fp_desc.cuh"
@@ -29,8 +30,6 @@
 #include "ldpc2_c2v_cache_register.cuh"
 
 using namespace ldpc2;
-
-#define USE_APP_ADDR_FP_DP 1
 
 namespace
 {
@@ -48,13 +47,13 @@ namespace
     // Sign updates with FP unit A couple of microseconds faster on V100...
     typedef sign_dst_fp_t                                                                       sign_mgr_t;
 
-    // APP address calculation
-    // Using floating point instruction APP address calculation
-    // sequence
-#if USE_APP_ADDR_FP_DP
-    template <int BG> using app_loc_t = app_loc_address_fp_dp_desc<__half, BG>;
+    // On AMD the compact column/shift descriptor reduces BG2 addressing cost.
+    // Both descriptors map each lifted edge to the same APP element.
+#if defined(__HIP_PLATFORM_AMD__)
+    template <int BG> using app_loc_t = std::conditional_t<BG == 2,
+        app_loc_address_fp_desc<__half, BG>, app_loc_address_fp_dp_desc<__half, BG>>;
 #else
-    template <int BG> using app_loc_t = app_loc_address_fp_desc<__half, BG>;
+    template <int BG> using app_loc_t = app_loc_address_fp_dp_desc<__half, BG>;
 #endif
 
     typedef C2V_storage_t<__half, 2>                                                            c2v_storage_t;
