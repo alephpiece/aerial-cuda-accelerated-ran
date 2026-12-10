@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare optimized and retained generic decoders on identical input tensors.
 
-Requires h5py/numpy only for reading exported validation tensors. Every
-comparison is byte-for-byte, including signed zero and NaN payloads.
+Compares the exported HDF5 tensors byte for byte. The example exports
+soft outputs as FP32 after converting them from decoder-native FP16.
 """
 import argparse
 import json
@@ -24,7 +24,8 @@ def main():
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, HIP_VISIBLE_DEVICES=str(args.device), CUPHY_HIP_BENCHMARK_LOG='1')
-    env.pop('CUPHY_HIP_LDPC_GENERIC', None)
+    for key in ('HSA_CU_MASK', 'ROC_GLOBAL_CU_MASK', 'CUPHY_HIP_LDPC_GENERIC'):
+        env.pop(key, None)
     results = []
 
     def compare(name, options):
