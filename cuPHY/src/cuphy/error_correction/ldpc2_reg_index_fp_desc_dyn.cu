@@ -145,16 +145,16 @@ namespace
 namespace
 {
 #if defined(__gfx936__)
-template <int STEP = 0>
+template <int Chunks, int STEP = 0>
 __device__ __forceinline__ void bg1_pack_wave_register(uint32_t& packed,
                                                       const __half* app, int wave, int lane)
 {
-    const unsigned long long votes = __ballot(llr_hard_decision(app[wave * 1408 + STEP * 64 + lane]));
+    const unsigned long long votes = __ballot(llr_hard_decision(app[(wave * Chunks + STEP) * 64 + lane]));
     asm volatile("v_writelane_b32 %0, %1, %2\n\t"
                  "v_writelane_b32 %0, %3, %4\n\t"
                  : "+v"(packed) : "s"(uint32_t(votes)), "n"(2 * STEP),
                                    "s"(uint32_t(votes >> 32)), "n"(2 * STEP + 1));
-    if constexpr(STEP + 1 < 22) bg1_pack_wave_register<STEP + 1>(packed, app, wave, lane);
+    if constexpr(STEP + 1 < Chunks) bg1_pack_wave_register<Chunks, STEP + 1>(packed, app, wave, lane);
 }
 
 #endif
@@ -173,7 +173,7 @@ __device__ __forceinline__ void bg1_hard_output(const LDPC_kernel_params& params
         const int lane = int(threadIdx.x) & 63;
         const int wave = int(threadIdx.x) / 64;
         uint32_t packed = 0;
-        bg1_pack_wave_register(packed, app_smem, wave, lane);
+        bg1_pack_wave_register<22>(packed, app_smem, wave, lane);
         if(lane < 44) out.dst_gmem[wave * 44 + lane] = packed;
         return;
     }
@@ -415,7 +415,7 @@ __device__ __forceinline__ unsigned split_sign(uint16_t word)
     return ((word & 0x8000u) || (word & 0x7fffu) == 0) ? 0x8000u : 0;
 }
 
-template <int Row>
+template <int Row, bool Bounded>
 __device__ __forceinline__ void split_layer(const LDPC_kernel_params& params, __half* app, int sharedOffset)
 {
     constexpr int degree = row_degree<1, Row>::value;
@@ -426,27 +426,25 @@ __device__ __forceinline__ void split_layer(const LDPC_kernel_params& params, __
     int position[pairs];
     uint16_t input[pairs];
     split_load<Row>(column, odd, app, position, input);
-    unsigned first = 0xffff;
-    unsigned second = 0xffff;
-    unsigned arg = 0;
+    unsigned first = 0x7fffu;
+    unsigned second = 0x7fffu;
     unsigned parity = 0;
     bool nan = false;
 #pragma unroll
     for (int i = 0; i < pairs; ++i)
     {
         const unsigned key = input[i] & 0x7fffu;
-        const bool replace = key < first;
-        second = replace ? first : min(second, key);
-        first = replace ? key : first;
-        arg = replace ? unsigned(i) : arg;
+        second = min(second, max(first, key));
+        first = min(first, key);
         parity ^= split_sign(input[i]);
-        nan |= key > 0x7c00u;
+        if constexpr (!Bounded) nan |= key > 0x7c00u;
     }
-    const unsigned otherFirst = __shfl_xor(first, 32, 64);
-    const unsigned otherSecond = __shfl_xor(second, 32, 64);
-    const unsigned otherParity = __shfl_xor(parity, 32, 64);
-    const bool otherNan = __shfl_xor(int(nan), 32, 64) != 0;
-    if (nan || otherNan)
+
+    // Each magnitude occupies 15 bits. Both half-waves can exchange the two
+    // minima, parity and unordered flag in one lane shuffle.
+    const unsigned summary = first | parity | (second << 16) | (unsigned(nan) << 31);
+    const unsigned peer = __shfl_xor(summary, 32, 64);
+    if (!Bounded && ((summary | peer) >> 31))
     {
         // Preserve the reference ordering for unordered comparisons.
         if (!odd)
@@ -454,9 +452,11 @@ __device__ __forceinline__ void split_layer(const LDPC_kernel_params& params, __
     }
     else
     {
-        const bool wins = first < otherFirst;
+        const unsigned otherFirst = peer & 0x7fffu;
+        const unsigned otherSecond = (peer >> 16) & 0x7fffu;
         const unsigned min1 = min(first, otherFirst);
-        const unsigned min2 = wins ? min(second, otherFirst) : min(first, otherSecond);
+        const unsigned min2 = min(max(first, otherFirst), min(second, otherSecond));
+        const unsigned rowParity = (summary ^ peer) & 0x8000u;
         const auto norm = params.norm.f16x2.x;
         const uint16_t norm1 = __half_as_ushort(__hmul(__ushort_as_half(min1), norm)) & 0x7fffu;
         const uint16_t norm2 = __half_as_ushort(__hmul(__ushort_as_half(min2), norm)) & 0x7fffu;
@@ -465,19 +465,21 @@ __device__ __forceinline__ void split_layer(const LDPC_kernel_params& params, __
         {
             if (2 * i + int(odd) < update_row_degree<1, Row>::value)
             {
-                const uint16_t c2v = ((wins && arg == i) ? norm2 : norm1) |
-                    (parity ^ otherParity ^ split_sign(input[i]));
+                // A tied minimum has min1 == min2, so its edge index is immaterial.
+                const uint16_t magnitude = (input[i] & 0x7fffu) == min1 ? norm2 : norm1;
+                const uint16_t c2v = magnitude | (rowParity ^ split_sign(input[i]));
                 app[position[i]] = __hadd(__ushort_as_half(input[i]), __ushort_as_half(c2v));
             }
         }
     }
     __syncthreads();
     if constexpr (Row + 1 < 8)
-        split_layer<Row + 1>(params, app, sharedOffset);
+        split_layer<Row + 1, Bounded>(params, app, sharedOffset);
 }
 }
 
-extern "C" __global__ __launch_bounds__(splitThreads, 1)
+template <bool Bounded>
+__global__ __launch_bounds__(splitThreads, 1)
 void ldpc2_BG1_layered_split_z384_rows8_iter1(LDPC_kernel_params params)
 {
     extern __shared__ char smem[];
@@ -488,20 +490,17 @@ void ldpc2_BG1_layered_split_z384_rows8_iter1(LDPC_kernel_params params)
     using Loader = llr_loader_variable_batch_convert<float, 4, llr_op_clamp>;
     Loader::load_sync(smem, params, blockIdx.x);
     auto* app = reinterpret_cast<__half*>(smem);
-    split_layer<0>(params, app, static_cast<int>(__cvta_generic_to_shared(smem)));
+    split_layer<0, Bounded>(params, app, static_cast<int>(__cvta_generic_to_shared(smem)));
 #if defined(__gfx936__)
     ldpc_dec_output_params<__half> out(params, blockIdx.x);
     if (out.num_cw_bits == 8448)
     {
         const int wave = threadIdx.x >> 6;
-        if (wave < 6)
-        {
-            const int lane = threadIdx.x & 63;
-            uint32_t packed = 0;
-            bg1_pack_wave_register(packed, app, wave, lane);
-            if (lane < 44)
-                out.dst_gmem[wave * 44 + lane] = packed;
-        }
+        const int lane = threadIdx.x & 63;
+        uint32_t packed = 0;
+        bg1_pack_wave_register<11>(packed, app, wave, lane);
+        if (lane < 22)
+            out.dst_gmem[wave * 22 + lane] = packed;
     }
     else
 #endif
@@ -965,11 +964,19 @@ cuphyStatus_t reg_index_fp_desc_dyn::decode(ldpc::decoder&                     d
                 static const bool forceGeneric = std::getenv("CUPHY_HIP_LDPC_GENERIC") != nullptr;
                 if(params.Z == 384 && params.num_parity_nodes == 8 &&
                    params.max_iterations == 1 && !forceGeneric)
-#if defined(__HIP_PLATFORM_AMD__)
-                    ldpc2_BG1_layered_split_z384_rows8_iter1<<<grdDim, splitThreads, SHMEM_SIZE, strm>>>(params);
-#else
-                    ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8_iter1<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params);
-#endif
+                {
+                    // HIP's ordered clamp maps every FP32 input (including NaN
+                    // and infinities) into [-clamp, clamp] for a finite clamp.
+                    // With norm in [0, 1] each layer can at most double the
+                    // largest magnitude. Eight doublings must fit in binary16.
+                    const bool bounded = params.clamp_value >= 0.0f &&
+                                         params.clamp_value <= 65504.0f / 256.0f &&
+                                         params.norm.u16x2.x <= 0x3c00u;
+                    if (bounded)
+                        ldpc2_BG1_layered_split_z384_rows8_iter1<true><<<grdDim, splitThreads, SHMEM_SIZE, strm>>>(params);
+                    else
+                        ldpc2_BG1_layered_split_z384_rows8_iter1<false><<<grdDim, splitThreads, SHMEM_SIZE, strm>>>(params);
+                }
                 else if(params.Z == 384 && params.num_parity_nodes == 8 && !forceGeneric)
                     ldpc2_BG1_reg_index_fp_desc_dyn_fp32_z384_rows8<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params);
                 else if(params.num_parity_nodes <= 8 && !forceGeneric)
