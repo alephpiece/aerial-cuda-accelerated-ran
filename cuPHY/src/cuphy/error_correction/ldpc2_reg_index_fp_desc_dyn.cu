@@ -516,6 +516,29 @@ void ldpc2_BG1_layered_split_z384_rows8_iter1(LDPC_kernel_params params)
 #endif
 
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cstring>
+#include "ldpc2_bg1_paired_output.cuh"
+namespace
+{
+bool supportsPairedOutput(const ldpc::decoder& decoder)
+{
+    if (decoder.sm_count() != bg1_paired_output::blocks) return false;
+    static thread_local int device = -1;
+    static thread_local bool compatible = false;
+    if (device != decoder.index())
+    {
+        hipDeviceProp_t properties{};
+        if (hipGetDeviceProperties(&properties, decoder.index()) != hipSuccess) return false;
+        compatible = std::strncmp(properties.gcnArchName, "gfx936", 6) == 0 &&
+                     (properties.gcnArchName[6] == '\0' || properties.gcnArchName[6] == ':');
+        device = decoder.index();
+    }
+    return compatible;
+}
+}
+#endif
+
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_reg_index_fp_desc_dyn()
 // Base graph 1 kernel, "legacy" tensor interface
@@ -972,7 +995,12 @@ cuphyStatus_t reg_index_fp_desc_dyn::decode(ldpc::decoder&                     d
                     const bool bounded = params.clamp_value >= 0.0f &&
                                          params.clamp_value <= 65504.0f / 256.0f &&
                                          params.norm.u16x2.x <= 0x3c00u;
-                    if (bounded)
+                    if (bounded && NUM_CW == 1 && params.Kb == 22 && supportsPairedOutput(dec))
+                    {
+                        using namespace bg1_paired_output;
+                        bg1_paired_output::decode<<<blocks, lifting, sharedBytes, strm>>>(params);
+                    }
+                    else if (bounded)
                         ldpc2_BG1_layered_split_z384_rows8_iter1<true><<<grdDim, splitThreads, SHMEM_SIZE, strm>>>(params);
                     else
                         ldpc2_BG1_layered_split_z384_rows8_iter1<false><<<grdDim, splitThreads, SHMEM_SIZE, strm>>>(params);
