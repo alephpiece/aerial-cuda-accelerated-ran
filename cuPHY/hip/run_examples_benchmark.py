@@ -404,7 +404,7 @@ def main():
         return
     args.logs.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    for key in ('ROCR_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'HSA_CU_MASK', 'CUPHY_HIP_LDPC_GENERIC', 'CUPHY_HIP_NATIVE_GRAPH',
+    for key in ('ROCR_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'HSA_CU_MASK', 'ROC_GLOBAL_CU_MASK', 'CUPHY_HIP_LDPC_GENERIC', 'CUPHY_HIP_NATIVE_GRAPH',
                 'CUPHY_HIP_LDPC_ALGO', 'CUPHY_HIP_LDPC_EARLY_STOP'):
         env.pop(key, None)
     env['HIP_VISIBLE_DEVICES'] = str(args.device)
@@ -412,7 +412,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     cases = reference_cases(args.reference)
     meta = dict(root=str(args.root), reference=str(args.reference), logs=str(args.logs), device=args.device,
-                runtime_environment={k: env[k] for k in ('HIP_ENABLE_DEFERRED_LOADING', 'HIP_MODULE_LOADING', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HSA_CU_MASK', 'HIP_GRAPH_ACCUMULATE_DISPATCH', 'HIP_GRAPH_USE_CMD_CACHE', 'HIP_KERNEL_BATCH_CEILING') if k in env},
+                runtime_environment={k: env[k] for k in ('HIP_ENABLE_DEFERRED_LOADING', 'HIP_MODULE_LOADING', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HSA_CU_MASK', 'ROC_GLOBAL_CU_MASK', 'HIP_GRAPH_ACCUMULATE_DISPATCH', 'HIP_GRAPH_USE_CMD_CACHE', 'HIP_KERNEL_BATCH_CEILING') if k in env},
                 head=run_capture(['git', '-C', str(args.root), 'rev-parse', 'HEAD']).strip(),
                 reference_sha256=hashlib.sha256(args.reference.read_bytes()).hexdigest(),
                 all_devices=run_capture(['hy-smi']),

@@ -517,24 +517,76 @@ void ldpc2_BG1_layered_split_z384_rows8_iter1(LDPC_kernel_params params)
 
 
 #if defined(__HIP_PLATFORM_AMD__)
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include "ldpc2_bg1_paired_output.cuh"
 namespace
 {
-bool supportsPairedOutput(const ldpc::decoder& decoder)
+bool rangesOverlap(const void* a, std::size_t bytesA, const void* b, std::size_t bytesB)
 {
-    if (decoder.sm_count() != bg1_paired_output::blocks) return false;
-    static thread_local int device = -1;
+    const auto x = reinterpret_cast<std::uintptr_t>(a);
+    const auto y = reinterpret_cast<std::uintptr_t>(b);
+    return x <= y ? y - x < bytesA : x - y < bytesB;
+}
+
+// One CTA per CU on the full-device configurations measured for this decoder.
+constexpr int maxPairedCUs = 80;
+
+bool hasFullCUMask(cudaStream_t stream, int numCUs)
+{
+    uint32_t mask[(maxPairedCUs + 31) / 32]{};
+    const int words = (numCUs + 31) / 32;
+    if (hipExtStreamGetCUMask(stream, words, mask) != hipSuccess) return false;
+    for (int i = 0; i < words; ++i)
+    {
+        const int validBits = std::min(32, numCUs - 32 * i);
+        const uint32_t required = UINT32_MAX >> (32 - validBits);
+        if ((mask[i] & required) != required) return false;
+    }
+    return true;
+}
+
+bool supportsPairedOutput(const ldpc::decoder& decoder, const LDPC_kernel_params& p, cudaStream_t stream)
+{
+    const int numCUs = decoder.sm_count();
+    if (numCUs != 64 && numCUs != maxPairedCUs) return false;
+
+    // Every CTA reads the whole codeword before writing its own output words.
+    // Overlapping buffers need the single-CTA path's load-before-write ordering.
+    const auto inputBytes = p.Z_var * sizeof(float);
+    const auto hardBytes = p.outputs_per_codeword * sizeof(uint32_t);
+    const auto softBytes = p.KbZ * sizeof(__half);
+    if (rangesOverlap(p.input_llr, inputBytes, p.out, hardBytes)) return false;
+    if (p.soft_out && (rangesOverlap(p.input_llr, inputBytes, p.soft_out, softBytes) ||
+                       rangesOverlap(p.out, hardBytes, p.soft_out, softBytes))) return false;
+
+    // DTK's mask query uses the current device even for an explicit stream.
+    int device;
+    if (hipGetDevice(&device) != hipSuccess || device != decoder.index()) return false;
+    const bool implicit = !stream || stream == hipStreamLegacy || stream == hipStreamPerThread;
+    if (!implicit)
+    {
+        hipDevice_t streamDevice;
+        if (hipStreamGetDevice(stream, &streamDevice) != hipSuccess || streamDevice != device) return false;
+    }
+
+    static thread_local int cachedDevice = -1;
     static thread_local bool compatible = false;
-    if (device != decoder.index())
+    if (device != cachedDevice)
     {
         hipDeviceProp_t properties{};
-        if (hipGetDeviceProperties(&properties, decoder.index()) != hipSuccess) return false;
-        compatible = std::strncmp(properties.gcnArchName, "gfx936", 6) == 0 &&
-                     (properties.gcnArchName[6] == '\0' || properties.gcnArchName[6] == ':');
-        device = decoder.index();
+        if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
+        // DTK does not expose the HSA queue mask through hipExtStreamGetCUMask.
+        const char* hsaMask = std::getenv("HSA_CU_MASK");
+        const char* rocMask = std::getenv("ROC_GLOBAL_CU_MASK");
+        compatible = !(hsaMask && *hsaMask) && !(rocMask && *rocMask) &&
+                     std::strncmp(properties.gcnArchName, "gfx936", 6) == 0 &&
+                     (properties.gcnArchName[6] == '\0' || properties.gcnArchName[6] == ':') &&
+                     hasFullCUMask(nullptr, numCUs);
+        cachedDevice = device;
     }
-    return compatible;
+    return compatible && (implicit || hasFullCUMask(stream, numCUs));
 }
 }
 #endif
@@ -995,10 +1047,12 @@ cuphyStatus_t reg_index_fp_desc_dyn::decode(ldpc::decoder&                     d
                     const bool bounded = params.clamp_value >= 0.0f &&
                                          params.clamp_value <= 65504.0f / 256.0f &&
                                          params.norm.u16x2.x <= 0x3c00u;
-                    if (bounded && NUM_CW == 1 && params.Kb == 22 && supportsPairedOutput(dec))
+                    if (bounded && NUM_CW == 1 && params.Kb == 22 && supportsPairedOutput(dec, params, strm))
                     {
-                        using namespace bg1_paired_output;
-                        bg1_paired_output::decode<<<blocks, lifting, sharedBytes, strm>>>(params);
+                        if (dec.sm_count() == 64)
+                            bg1_paired_output::launch<64>(params, strm);
+                        else
+                            bg1_paired_output::launch<maxPairedCUs>(params, strm);
                     }
                     else if (bounded)
                         ldpc2_BG1_layered_split_z384_rows8_iter1<true><<<grdDim, splitThreads, SHMEM_SIZE, strm>>>(params);

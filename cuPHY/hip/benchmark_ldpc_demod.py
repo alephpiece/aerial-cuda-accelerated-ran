@@ -36,10 +36,11 @@ def main():
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, HIP_VISIBLE_DEVICES=str(args.device), CUPHY_HIP_BENCHMARK_LOG='1')
+    for key in ('HSA_CU_MASK', 'ROC_GLOBAL_CU_MASK', 'CUPHY_HIP_LDPC_GENERIC'):
+        env.pop(key, None)
     if args.cu_mask is not None:
         env.update(ROCR_VISIBLE_DEVICES=str(args.device), HIP_VISIBLE_DEVICES='0',
                    HSA_CU_MASK='0:' + args.cu_mask)
-    env.pop('CUPHY_HIP_LDPC_GENERIC', None)
     if args.cpu is not None:
         os.sched_setaffinity(0, {args.cpu})
 
@@ -54,10 +55,10 @@ def main():
                     cpu_affinity=sorted(os.sched_getaffinity(0)),
                     start_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()),
                     timer='original example API loop between GPU events',
-                    ldpc_block=384, demod_block=1024,
+                    demod_block=1024,
                     cu_mask=args.cu_mask,
                     runtime_environment={key: env.get(key) for key in
-                        ['HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HSA_CU_MASK',
+                        ['HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HSA_CU_MASK', 'ROC_GLOBAL_CU_MASK',
                          'HIP_FORCE_DEV_KERNARG', 'HIP_DIRECT_DISPATCH']},
                     a100x_ldpc_us=17.4, a100x_demod_us=56.6,
                     a100x_baseline='A100X-examples-benchmark-result.txt; historical single run',

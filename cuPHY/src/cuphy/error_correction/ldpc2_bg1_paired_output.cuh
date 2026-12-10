@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
+
 // One CTA owns a subset of 264 packed output words. Each CTA reconstructs
 // the same decoder state locally so that rows have no inter-CTA dependency.
 namespace bg1_paired_output
 {
 constexpr int lifting            = 384;
-constexpr int blocks             = 64;
 constexpr int informationColumns = 22;
 constexpr int rows               = 8;
 constexpr int maxEdges           = informationColumns; // Includes the final readout of the systematic columns.
@@ -21,12 +22,12 @@ struct PairIndex
 };
 struct Schedule
 {
-    Edge      graph[rows + 1][maxEdges]{};
-    int       degree[rows + 1]{};
-    int       slot[rows + 1][maxEdges / 2]{};
-    PairIndex next[rows][maxEdges]{};
-    bool      fromChannel[rows + 1][maxEdges]{};
-    int       slots{};
+    Edge                          graph[rows + 1][maxEdges]{};
+    int                           degree[rows + 1]{};
+    std::array<int, maxEdges / 2> slot[rows + 1]{};
+    PairIndex                     next[rows][maxEdges]{};
+    bool                          fromChannel[rows + 1][maxEdges]{};
+    int                           slots{};
 };
 
 template <int Row, int E = 0>
@@ -50,7 +51,9 @@ constexpr Schedule makeSchedule()
     for(int c = 0; c < informationColumns; ++c) s.graph[rows][c] = {c, 0};
     PairIndex producer[informationColumns + rows]{};
     for(auto& p : producer) p.row = -1;
-    int birth[rows + 1][maxEdges / 2]{};
+    // A pair needs its slot from the first write to either half (-1 for a
+    // channel input) through the end of its consumer row, inclusive.
+    int firstWriteRow[rows + 1][maxEdges / 2]{};
     for(int r = 0; r <= rows; ++r)
         for(int e = 0; e < s.degree[r]; ++e)
         {
@@ -60,22 +63,23 @@ constexpr Schedule makeSchedule()
                 s.fromChannel[r][e] = true;
             else
                 s.next[previous.row][previous.edge] = {r, e};
-            if(!(e & 1) || previous.row < birth[r][e / 2]) birth[r][e / 2] = previous.row;
+            int& firstWrite = firstWriteRow[r][e / 2];
+            if(e % 2 == 0 || previous.row < firstWrite) firstWrite = previous.row;
             producer[column] = {r, e};
         }
-    // A slot holds two FP16 values in the lifting order of their next reader.
-    // Retire it only after the reader's entire row to avoid read/write races.
-    int lastUse[(rows + 1) * (maxEdges / 2)]{};
+    // Reads and writes within a row can overlap. Reuse a slot only if its
+    // previous consumer row finished before the new pair's first write.
+    int lastReadRow[(rows + 1) * (maxEdges / 2)]{};
     for(int start = -1; start < rows; ++start)
         for(int r = 0; r <= rows; ++r)
             for(int pair = 0; 2 * pair < s.degree[r]; ++pair)
-                if(birth[r][pair] == start)
+                if(firstWriteRow[r][pair] == start)
                 {
                     int slot = 0;
-                    while(slot < s.slots && lastUse[slot] >= start) ++slot;
+                    while(slot < s.slots && lastReadRow[slot] >= start) ++slot;
                     if(slot == s.slots) ++s.slots;
-                    lastUse[slot]   = r;
-                    s.slot[r][pair] = slot;
+                    lastReadRow[slot] = r;
+                    s.slot[r][pair]   = slot;
                 }
     return s;
 }
@@ -213,6 +217,7 @@ __device__ __forceinline__ void decodeRows(Pair* shared, unsigned norm, int z)
 }
 #endif
 
+template <unsigned Blocks>
 __global__ __launch_bounds__(384, 1) void decode(LDPC_kernel_params p)
 {
 #if defined(__gfx936__)
@@ -222,14 +227,44 @@ __global__ __launch_bounds__(384, 1) void decode(LDPC_kernel_params p)
     loadChannel(shared, input, __float2half2_rn(p.clamp_value), z);
     __syncthreads();
     decodeRows(shared, p.norm.u32, z);
-    const unsigned word = blockIdx.x + (z / 64) * blocks;
-    if(word >= informationColumns * lifting / 32) return;
-    const unsigned     column = word / 12, pos = (word % 12) * 32 + (z & 31);
-    constexpr unsigned slots[11] = {schedule.slot[rows][0], schedule.slot[rows][1], schedule.slot[rows][2], schedule.slot[rows][3], schedule.slot[rows][4], schedule.slot[rows][5], schedule.slot[rows][6], schedule.slot[rows][7], schedule.slot[rows][8], schedule.slot[rows][9], schedule.slot[rows][10]};
-    const auto         v         = __ushort_as_half(shared[slots[column / 2] * lifting + pos].half[column & 1]);
-    const auto         votes     = __ballot(llr_hard_decision(v));
-    if(!(z & 63)) output_codeword_addr::get(p, 0)[word] = unsigned(votes);
-    if(p.soft_out && !(z & 32)) static_cast<__half*>(p.soft_out)[word * 32 + (z & 31)] = v;
+
+    constexpr unsigned wavefrontSize  = 64;
+    constexpr unsigned bitsPerWord    = 32;
+    constexpr unsigned wordsPerColumn = lifting / bitsPerWord;
+    constexpr auto     outputSlots    = schedule.slot[rows];
+
+    // Each wavefront packs one word. Both halves vote on the same bits;
+    // the lower half packs adjacent soft outputs into 32-bit stores.
+    constexpr unsigned wavesPerBlock = lifting / wavefrontSize;
+    constexpr unsigned totalWords    = informationColumns * wordsPerColumn;
+    constexpr unsigned wordsPerPass  = wavesPerBlock * Blocks;
+    const unsigned     lane          = z % wavefrontSize;
+    const unsigned     bit           = lane % bitsPerWord;
+    const unsigned     wave          = z / wavefrontSize;
+#pragma unroll
+    for(unsigned base = 0; base < totalWords; base += wordsPerPass)
+    {
+        const unsigned word = base + blockIdx.x + wave * Blocks;
+        if(word >= totalWords) return;
+        const unsigned column = word / wordsPerColumn;
+        const unsigned pos    = (word % wordsPerColumn) * bitsPerWord + bit;
+        const auto     v      = __ushort_as_half(shared[outputSlots[column / 2] * lifting + pos].half[column % 2]);
+        const auto     votes  = __ballot(llr_hard_decision(v));
+        if(lane == 0) output_codeword_addr::get(p, 0)[word] = unsigned(votes);
+        if(p.soft_out && lane < bitsPerWord)
+        {
+            const unsigned value = __half_as_ushort(v);
+            const unsigned peer  = __shfl_xor(value, 1, bitsPerWord);
+            if(bit % 2 == 0)
+                static_cast<uint32_t*>(p.soft_out)[(word * bitsPerWord + bit) / 2] = value | (peer << 16);
+        }
+    }
 #endif
+}
+// Keep the launch grid and the compile-time output stride identical.
+template <unsigned Blocks>
+void launch(const LDPC_kernel_params& params, cudaStream_t stream)
+{
+    decode<Blocks><<<Blocks, lifting, sharedBytes, stream>>>(params);
 }
 } // namespace bg1_paired_output
