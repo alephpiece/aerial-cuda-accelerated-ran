@@ -3301,7 +3301,8 @@ CUresult PdschTx::CompactGraph::update(const CompactGraphParams& params) const
 {
     for (size_t i = 0; i < nodes.size(); ++i)
     {
-        if (nodes[i] != nullptr)
+        // The caller disables optional nodes that have no parameters for this slot.
+        if (nodes[i] != nullptr && params[i] != nullptr)
         {
             const CUresult status = cuGraphExecKernelNodeSetParams(exec, nodes[i], params[i]);
             if (status != CUDA_SUCCESS)
@@ -3365,21 +3366,25 @@ CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
     if (!prepareFusedEncode(multiple_cbs))
         return nullptr;
 
-    // Short TBs and directly mapped TBs share a graph so switching modes needs no new instance.
     constexpr size_t tb_crc = 1, encode = 2, rm = 4;
-    const bool separate_tb_crc = m_raw_tb_crc.func != nullptr;
-    CompactGraphParams params{};
-    params[tb_crc] = separate_tb_crc ? &m_raw_tb_crc : nullptr;
-    params[encode] = &m_fused_crc_ldpc;
-    params[rm] = &m_rate_matching_launch_cfg->m_kernelNodeParams[0];
+    const auto* mapping = &m_rate_matching_launch_cfg->m_kernelNodeParams[0];
+    CompactGraphParams active{};
+    active[tb_crc] = m_raw_tb_crc.func ? &m_raw_tb_crc : nullptr;
+    active[encode] = &m_fused_crc_ldpc;
+    active[rm] = m_fused_maps_data ? nullptr : mapping;
 
-    auto& cached = m_fused_compact_graphs[separate_tb_crc];
+    auto& cached = m_fused_compact_graph;
     CUresult status = CUDA_SUCCESS;
     if (!cached)
     {
         try
         {
-            cached = instantiateCompactGraph(params);
+            // Seed the full chain even when the first slot folds TB CRC or maps data inline.
+            auto seed = active;
+            if (!seed[tb_crc])
+                seed[tb_crc] = &m_crc_encode_launch_cfg->m_kernelNodeParams[0];
+            seed[rm] = mapping;
+            cached = instantiateCompactGraph(seed);
         }
         catch (const std::exception& error)
         {
@@ -3387,17 +3392,15 @@ CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
             return nullptr;
         }
     }
-    else if (m_fused_maps_data)
-    {
-        status = cuGraphExecKernelNodeSetParams(cached->exec, cached->nodes[encode], params[encode]);
-    }
     else
     {
-        status = cached->update(params);
+        status = cached->update(active);
     }
 
-    if (status == CUDA_SUCCESS && !separate_tb_crc)
-        status = cuGraphNodeSetEnabled(cached->exec, cached->nodes[rm], !m_fused_maps_data);
+    if (status == CUDA_SUCCESS)
+        status = cuGraphNodeSetEnabled(cached->exec, cached->nodes[tb_crc], active[tb_crc] != nullptr);
+    if (status == CUDA_SUCCESS)
+        status = cuGraphNodeSetEnabled(cached->exec, cached->nodes[rm], active[rm] != nullptr);
     if (status == CUDA_SUCCESS)
         return cached->exec;
 
