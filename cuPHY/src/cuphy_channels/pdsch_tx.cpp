@@ -3365,23 +3365,21 @@ CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
     if (!prepareFusedEncode(multiple_cbs))
         return nullptr;
 
+    // Short TBs and directly mapped TBs share a graph so switching modes needs no new instance.
+    constexpr size_t tb_crc = 1, encode = 2, rm = 4;
     const bool separate_tb_crc = m_raw_tb_crc.func != nullptr;
-    const CompactGraphParams params{
-        nullptr,
-        separate_tb_crc ? &m_raw_tb_crc : nullptr,
-        &m_fused_crc_ldpc,
-        nullptr,
-        m_fused_maps_data ? nullptr : &m_rate_matching_launch_cfg->m_kernelNodeParams[0],
-        nullptr,
-    };
-    // Cache by topology. Direct mapping also handles the TB CRC in the encoding grid.
-    auto& cached = m_fused_maps_data ? m_direct_map_graph : m_fused_compact_graphs[separate_tb_crc];
+    CompactGraphParams params{};
+    params[tb_crc] = separate_tb_crc ? &m_raw_tb_crc : nullptr;
+    params[encode] = &m_fused_crc_ldpc;
+    params[rm] = &m_rate_matching_launch_cfg->m_kernelNodeParams[0];
+
+    auto& cached = m_fused_compact_graphs[separate_tb_crc];
+    CUresult status = CUDA_SUCCESS;
     if (!cached)
     {
         try
         {
             cached = instantiateCompactGraph(params);
-            return cached->exec;
         }
         catch (const std::exception& error)
         {
@@ -3389,8 +3387,17 @@ CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
             return nullptr;
         }
     }
+    else if (m_fused_maps_data)
+    {
+        status = cuGraphExecKernelNodeSetParams(cached->exec, cached->nodes[encode], params[encode]);
+    }
+    else
+    {
+        status = cached->update(params);
+    }
 
-    const CUresult status = cached->update(params);
+    if (status == CUDA_SUCCESS && !separate_tb_crc)
+        status = cuGraphNodeSetEnabled(cached->exec, cached->nodes[rm], !m_fused_maps_data);
     if (status == CUDA_SUCCESS)
         return cached->exec;
 

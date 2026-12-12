@@ -476,7 +476,6 @@ private:
 
     std::array<std::unique_ptr<CompactGraph>, 2> m_compact_graphs{};
     std::array<std::unique_ptr<CompactGraph>, 2> m_fused_compact_graphs{};
-    std::unique_ptr<CompactGraph> m_direct_map_graph;
     crcEncodeDescr_t m_raw_crc{};
     CUDA_KERNEL_NODE_PARAMS m_raw_tb_crc{};
     void* m_raw_tb_crc_arg{};
