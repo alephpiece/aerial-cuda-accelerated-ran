@@ -3070,7 +3070,7 @@ cuphyStatus_t PdschTx::RunMultipleCells(const cudaStream_t& cuda_strm, bool ref_
         if (m_raw_tb_crc.func)
             CU_CHECK_EXCEPTION(launch_kernel(m_raw_tb_crc, cuda_strm));
         CU_CHECK_EXCEPTION(launch_kernel(m_fused_crc_ldpc, cuda_strm));
-        if (!m_fused_stream_maps_data)
+        if (!m_fused_maps_data)
             runRateMatchingMultipleCells(cuda_strm, ref_check);
         else if (ref_check)
             failed_ref_checks += (refCheckModulationMultipleCells(cuda_strm) != 0);
@@ -3339,17 +3339,17 @@ bool PdschTx::prepareFusedEncode(bool multiple_cbs)
     m_raw_crc.d_inputTransportBlocks = reinterpret_cast<const uint32_t*>(
         d_prepare_crc_input_buffer.get() + tb.tbStartOffset);
     // The final CB can reduce one 32-bit TB word per thread.
-    const bool fold_tb_crc = !graph_mode && multiple_cbs &&
+    const bool fold_tb_crc = multiple_cbs &&
                              expected_bytes <= PDSCH_FOLDED_TB_THREADS * sizeof(uint32_t);
-    const unsigned direct_res_per_cb = !graph_mode && !fold_tb_crc && scrambling && layer_mapping
+    const unsigned direct_res_per_cb = !fold_tb_crc && scrambling && layer_mapping
                                            ? directMapREsPerCb(tb, h_dmrs_params[0]) : 0;
     if (!setupPdschFusedEncode(m_fused_crc_ldpc, m_fused_crc_ldpc_args.data(), m_raw_crc, crc,
                                m_ldpc_encode_launch_cfg[0], tb, *m_dmrs_launch_cfg, fold_tb_crc, direct_res_per_cb))
         return false;
-    m_fused_stream_maps_data = direct_res_per_cb != 0;
+    m_fused_maps_data = direct_res_per_cb != 0;
 
     m_raw_tb_crc = {};
-    if (multiple_cbs && !fold_tb_crc && !m_fused_stream_maps_data)
+    if (multiple_cbs && !fold_tb_crc && !m_fused_maps_data)
     {
         m_raw_tb_crc = crc.m_kernelNodeParams[0];
         m_raw_tb_crc_arg = &m_raw_crc;
@@ -3365,15 +3365,17 @@ CUgraphExec PdschTx::tryFusedCompactGraph(bool multiple_cbs)
     if (!prepareFusedEncode(multiple_cbs))
         return nullptr;
 
+    const bool separate_tb_crc = m_raw_tb_crc.func != nullptr;
     const CompactGraphParams params{
         nullptr,
-        multiple_cbs ? &m_raw_tb_crc : nullptr,
+        separate_tb_crc ? &m_raw_tb_crc : nullptr,
         &m_fused_crc_ldpc,
         nullptr,
-        &m_rate_matching_launch_cfg->m_kernelNodeParams[0],
+        m_fused_maps_data ? nullptr : &m_rate_matching_launch_cfg->m_kernelNodeParams[0],
         nullptr,
     };
-    auto& cached = m_fused_compact_graphs[multiple_cbs];
+    // Cache by topology. Direct mapping also handles the TB CRC in the encoding grid.
+    auto& cached = m_fused_maps_data ? m_direct_map_graph : m_fused_compact_graphs[separate_tb_crc];
     if (!cached)
     {
         try
