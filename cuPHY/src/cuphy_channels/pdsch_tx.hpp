@@ -475,7 +475,7 @@ private:
     };
 
     std::array<std::unique_ptr<CompactGraph>, 2> m_compact_graphs{};
-    std::array<std::unique_ptr<CompactGraph>, 2> m_fused_compact_graphs{};
+    std::unique_ptr<CompactGraph> m_fused_compact_graph;
     crcEncodeDescr_t m_raw_crc{};
     CUDA_KERNEL_NODE_PARAMS m_raw_tb_crc{};
     void* m_raw_tb_crc_arg{};
@@ -486,7 +486,7 @@ private:
     bool m_general_graph_launched{};
     bool m_fused_stream_supported{};
     bool m_fused_stream_ready{};
-    bool m_fused_stream_maps_data{};
+    bool m_fused_maps_data{};
 
     void createCompactGraphsIfSupported();
     std::unique_ptr<CompactGraph> createCompactGraph(bool include_tb_crc);
